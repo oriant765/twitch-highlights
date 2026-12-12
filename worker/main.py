@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import shutil
@@ -19,7 +20,10 @@ from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
 
-app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.0")
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logger = logging.getLogger("twitch-highlights-worker")
+
+app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.1")
 WORKER_API_SECRET = os.getenv("WORKER_API_SECRET", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 HF_TOKEN = os.getenv("HF_TOKEN", "")
@@ -222,13 +226,17 @@ def keep_worker_awake(stop_event: threading.Event):
     domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "twitch-highlights-worker-production.up.railway.app")
     url = f"https://{domain}/internal/keepalive"
     while not stop_event.wait(60):
+        if stop_event.is_set():
+            break
         try:
             request = urllib.request.Request(url, headers={"x-worker-secret": WORKER_API_SECRET})
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=5) as response:
                 response.read(64)
-        except Exception:
+        except Exception as exc:
             # A transient ping failure must not fail the video job.
-            pass
+            logger.warning("Keepalive request failed: %s", exc)
+        if stop_event.is_set():
+            break
 
 def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
     job_id = str(job_id)
@@ -276,13 +284,18 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
             set_job(job_id, "completed", output_duration_seconds=output_duration,
                     output_storage_uri=output_uri, error_message=None)
     except Exception as exc:
+        logger.exception("Job %s failed; stopping keepalive and marking job failed", job_id)
         try:
             set_job(job_id, "failed", error_message=str(exc)[:4000])
         except Exception:
-            pass
+            logger.exception("Could not persist failed status for job %s", job_id)
     finally:
+        # Stop self-requests on both success and failure so Railway can sleep
+        # as soon as the job has no more work to do.
         stop_heartbeat.set()
-        heartbeat.join(timeout=2)
+        heartbeat.join(timeout=6)
+        if heartbeat.is_alive():
+            logger.warning("Keepalive thread for job %s did not stop within 6 seconds", job_id)
 
 @app.get("/internal/keepalive")
 def internal_keepalive(x_worker_secret: str = Header(default="")):
