@@ -323,7 +323,8 @@ def get_job(job_id: str, x_worker_secret: str = Header(default="")):
             "id": str(job[0]), "vod_url": job[1], "status": job[2],
             "target_percent": job[3], "quality": job[4],
             "source_duration_seconds": job[5], "output_duration_seconds": job[6],
-            "output_storage_uri": job[7], "error": job[8],\n            "download_url": make_download_url(job_id) if job[2] == "completed" else None,
+            "output_storage_uri": job[7], "error": job[8],
+            "download_url": make_download_url(job_id) if job[2] == "completed" else None,
             "created_at": job[9].isoformat(), "updated_at": job[10].isoformat(),
             "clips": [{"start": c[0], "end": c[1], "score": float(c[2]) if c[2] is not None else None,
                        "reason": c[3], "position": c[4]} for c in clips]
