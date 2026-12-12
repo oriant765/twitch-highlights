@@ -1,0 +1,288 @@
+import json
+import logging
+import math
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+import httpx
+
+logger = logging.getLogger("twitch-highlights-groq")
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "whisper-large-v3-turbo")
+MAX_FILE_BYTES = 24 * 1024 * 1024
+HOURLY_AUDIO_BUDGET = 6600
+DAILY_AUDIO_BUDGET = 27000
+CHUNK_TARGET_SECONDS = 650
+CHUNK_OVERLAP_SECONDS = 1.5
+GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+
+
+def _silence_midpoints(source: Path):
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-i", str(source), "-vn",
+            "-af", "silencedetect=noise=-32dB:d=0.45",
+            "-f", "null", "-"
+        ],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    starts = []
+    points = []
+    for line in proc.stderr.splitlines():
+        start_match = re.search(r"silence_start:\s*([0-9.]+)", line)
+        end_match = re.search(r"silence_end:\s*([0-9.]+)", line)
+        if start_match:
+            starts.append(float(start_match.group(1)))
+        elif end_match and starts:
+            start = starts.pop(0)
+            end = float(end_match.group(1))
+            if end - start >= 0.45:
+                points.append((start + end) / 2)
+    return points
+
+
+def prepare_groq_chunks(job_id, source: Path, duration: int, folder: Path, db_fn, upload_fn):
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY не настроен в Railway")
+
+    with db_fn() as conn:
+        existing = conn.execute(
+            "SELECT count(*) FROM twitch_highlights.transcription_chunks WHERE job_id = %s",
+            (job_id,)
+        ).fetchone()[0]
+    if existing:
+        return existing
+
+    silence_points = _silence_midpoints(source)
+    core_ranges = []
+    core_start = 0.0
+    while core_start < duration:
+        target = min(float(duration), core_start + CHUNK_TARGET_SECONDS)
+        if target >= duration:
+            core_end = float(duration)
+        else:
+            candidates = [
+                point for point in silence_points
+                if core_start + CHUNK_TARGET_SECONDS - 35 <= point <= core_start + CHUNK_TARGET_SECONDS + 35
+                and point > core_start + 300
+                and point < duration
+            ]
+            core_end = min(candidates, key=lambda point: abs(point - target)) if candidates else target
+        if core_end <= core_start:
+            raise RuntimeError("Не удалось разделить аудио на фрагменты")
+        core_ranges.append((core_start, core_end))
+        core_start = core_end
+
+    for index, (core_start, core_end) in enumerate(core_ranges, 1):
+        audio_start = max(0.0, core_start - CHUNK_OVERLAP_SECONDS)
+        audio_end = min(float(duration), core_end + CHUNK_OVERLAP_SECONDS)
+        audio_path = folder / f"groq_chunk_{index:04d}.mp3"
+        seconds = audio_end - audio_start
+        command = [
+            "ffmpeg", "-y", "-ss", f"{audio_start:.3f}", "-i", str(source),
+            "-t", f"{seconds:.3f}", "-vn", "-ac", "1", "-ar", "16000",
+            "-c:a", "libmp3lame", "-b:a", "48k", "-write_xing", "0",
+            str(audio_path)
+        ]
+        proc = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode:
+            raise RuntimeError((proc.stderr or "Не удалось подготовить аудиофрагмент")[-2500:])
+        if audio_path.stat().st_size > MAX_FILE_BYTES:
+            audio_path.unlink(missing_ok=True)
+            raise RuntimeError(f"Аудиофрагмент {index} превышает ограничение 24 МБ")
+        remote_uri = f"hf://buckets/{os.getenv('HF_BUCKET', 'oriant765/twitch-highlights-vods')}/{job_id}/audio/chunk_{index:04d}.mp3"
+        upload_fn(audio_path, remote_uri)
+        with db_fn() as conn:
+            conn.execute(
+                """INSERT INTO twitch_highlights.transcription_chunks
+                   (job_id, chunk_index, start_seconds, end_seconds, storage_uri, status, file_size_bytes)
+                   VALUES (%s, %s, %s, %s, %s, 'pending', %s)
+                   ON CONFLICT (job_id, chunk_index) DO NOTHING""",
+                (job_id, index, int(audio_start), int(math.ceil(audio_end)), remote_uri, audio_path.stat().st_size)
+            )
+        audio_path.unlink(missing_ok=True)
+
+    return len(core_ranges)
+
+
+def _quota_resume_time(events, limit_seconds):
+    used = sum(int(row[1]) for row in events)
+    if used <= limit_seconds:
+        return None
+    released = 0
+    for requested_at, audio_seconds in events:
+        released += int(audio_seconds)
+        if used - released <= limit_seconds:
+            return requested_at.timestamp() + 3600 if limit_seconds == HOURLY_AUDIO_BUDGET else requested_at.timestamp() + 86400
+    return time.time() + 3600
+
+
+def _reserve_audio(job_id, chunk_id, audio_seconds, db_fn):
+    with db_fn() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(74190521)")
+        hour_events = conn.execute(
+            """SELECT requested_at, audio_seconds FROM twitch_highlights.groq_usage_events
+               WHERE requested_at > now() - interval '1 hour' ORDER BY requested_at"""
+        ).fetchall()
+        day_events = conn.execute(
+            """SELECT requested_at, audio_seconds FROM twitch_highlights.groq_usage_events
+               WHERE requested_at > now() - interval '24 hours' ORDER BY requested_at"""
+        ).fetchall()
+        hour_used = sum(int(row[1]) for row in hour_events)
+        day_used = sum(int(row[1]) for row in day_events)
+        due_times = []
+        if hour_used + audio_seconds > HOURLY_AUDIO_BUDGET:
+            due = _quota_resume_time(hour_events, HOURLY_AUDIO_BUDGET - audio_seconds)
+            due_times.append(due or time.time() + 3600)
+        if day_used + audio_seconds > DAILY_AUDIO_BUDGET:
+            due = _quota_resume_time(day_events, DAILY_AUDIO_BUDGET - audio_seconds)
+            due_times.append(due or time.time() + 86400)
+        if due_times:
+            resume_at = max(due_times)
+            conn.execute(
+                """UPDATE twitch_highlights.jobs
+                   SET status = 'waiting_transcription',
+                       transcription_next_at = to_timestamp(%s),
+                       updated_at = now()
+                   WHERE id = %s""",
+                (resume_at, job_id)
+            )
+            return False, resume_at
+
+        conn.execute(
+            """INSERT INTO twitch_highlights.groq_usage_events(chunk_id, audio_seconds)
+               VALUES (%s, %s)""",
+            (chunk_id, audio_seconds)
+        )
+        conn.execute(
+            "UPDATE twitch_highlights.transcription_chunks SET status = 'processing' WHERE id = %s",
+            (chunk_id,)
+        )
+        return True, None
+
+
+def _call_groq(audio_path: Path):
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY не настроен в Railway")
+    with audio_path.open("rb") as audio:
+        response = httpx.post(
+            GROQ_URL,
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            data={
+                "model": GROQ_MODEL,
+                "response_format": "verbose_json",
+                "temperature": "0",
+                "timestamp_granularities[]": "segment"
+            },
+            files={"file": (audio_path.name, audio, "audio/mpeg")},
+            timeout=900
+        )
+    if response.status_code == 429:
+        retry_after = response.headers.get("retry-after", "60")
+        try:
+            delay = max(60, int(float(retry_after)))
+        except ValueError:
+            delay = 60
+        raise RuntimeError(f"GROQ_RATE_LIMIT:{delay}")
+    if response.status_code >= 400:
+        raise RuntimeError(f"Groq API {response.status_code}: {response.text[:1500]}")
+    return response.json()
+
+
+def transcribe_pending_chunks(job_id, folder: Path, db_fn, download_fn):
+    while True:
+        with db_fn() as conn:
+            row = conn.execute(
+                """SELECT id, chunk_index, start_seconds, end_seconds, storage_uri, status
+                   FROM twitch_highlights.transcription_chunks
+                   WHERE job_id = %s AND status <> 'completed'
+                   ORDER BY chunk_index LIMIT 1""",
+                (job_id,)
+            ).fetchone()
+        if not row:
+            break
+
+        chunk_id, chunk_index, start_seconds, end_seconds, storage_uri, status = row
+        audio_seconds = max(1, int(end_seconds - start_seconds))
+        reserved, resume_at = _reserve_audio(job_id, chunk_id, audio_seconds, db_fn)
+        if not reserved:
+            logger.info("Job %s is waiting for Groq quota until %s", job_id, resume_at)
+            return None
+
+        audio_path = folder / f"resume_chunk_{chunk_index:04d}.mp3"
+        download_fn(storage_uri, audio_path)
+        try:
+            result = _call_groq(audio_path)
+        except RuntimeError as exc:
+            message = str(exc)
+            if message.startswith("GROQ_RATE_LIMIT:"):
+                delay = int(message.split(":", 1)[1])
+                resume_at = time.time() + delay
+                with db_fn() as conn:
+                    conn.execute(
+                        """UPDATE twitch_highlights.transcription_chunks SET status = 'pending' WHERE id = %s;
+                           UPDATE twitch_highlights.jobs SET status = 'waiting_transcription',
+                             transcription_next_at = to_timestamp(%s), updated_at = now() WHERE id = %s""",
+                        (chunk_id, resume_at, job_id)
+                    )
+                return None
+            raise
+        finally:
+            audio_path.unlink(missing_ok=True)
+
+        local_segments = result.get("segments") or []
+        segments = []
+        for segment in local_segments:
+            text = (segment.get("text") or "").strip()
+            if not text:
+                continue
+            segments.append({
+                "start": float(start_seconds) + float(segment.get("start", 0)),
+                "end": float(start_seconds) + float(segment.get("end", 0)),
+                "text": text
+            })
+        if not segments:
+            raise RuntimeError(f"Groq не вернул распознанную речь для фрагмента {chunk_index}")
+        with db_fn() as conn:
+            conn.execute(
+                """UPDATE twitch_highlights.transcription_chunks
+                   SET status = 'completed', transcript = %s::jsonb, transcribed_at = now()
+                   WHERE id = %s""",
+                (json.dumps(segments, ensure_ascii=False), chunk_id)
+            )
+        time.sleep(3.1)
+
+    with db_fn() as conn:
+        rows = conn.execute(
+            """SELECT transcript FROM twitch_highlights.transcription_chunks
+               WHERE job_id = %s ORDER BY chunk_index""",
+            (job_id,)
+        ).fetchall()
+        pending = conn.execute(
+            """SELECT count(*) FROM twitch_highlights.transcription_chunks
+               WHERE job_id = %s AND status <> 'completed'""",
+            (job_id,)
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE twitch_highlights.jobs SET transcription_next_at = NULL, updated_at = now() WHERE id = %s",
+            (job_id,)
+        )
+    if pending:
+        return None
+
+    merged = []
+    seen = set()
+    for row in rows:
+        for segment in (row[0] or []):
+            normalized = re.sub(r"\W+", "", segment["text"].lower())
+            key = (normalized, round(float(segment["start"]) / 2))
+            if not normalized or key in seen:
+                continue
+            seen.add(key)
+            merged.append(segment)
+    merged.sort(key=lambda item: item["start"])
+    return merged
