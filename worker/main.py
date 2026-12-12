@@ -1,15 +1,20 @@
+import hashlib
+import hmac
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
 import psycopg
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
 
 app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.0")
@@ -285,6 +290,16 @@ def create_job(payload: JobRequest, background: BackgroundTasks,
     background.add_task(process_job, job_id, str(payload.vod_url), payload.target_percent, payload.quality)
     return {"id": job_id, "status": "queued", "target_percent": payload.target_percent}
 
+def make_download_url(job_id: str) -> str:
+    expires = int(time.time()) + 7200
+    signature = hmac.new(
+        WORKER_API_SECRET.encode(),
+        f"{job_id}:{expires}".encode(),
+        hashlib.sha256
+    ).hexdigest()
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "twitch-highlights-worker-production.up.railway.app")
+    return f"https://{domain}/download/{job_id}?expires={expires}&sig={signature}"
+
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str, x_worker_secret: str = Header(default="")):
     require_secret(x_worker_secret)
@@ -308,7 +323,7 @@ def get_job(job_id: str, x_worker_secret: str = Header(default="")):
             "id": str(job[0]), "vod_url": job[1], "status": job[2],
             "target_percent": job[3], "quality": job[4],
             "source_duration_seconds": job[5], "output_duration_seconds": job[6],
-            "output_storage_uri": job[7], "error": job[8],
+            "output_storage_uri": job[7], "error": job[8],\n            "download_url": make_download_url(job_id) if job[2] == "completed" else None,
             "created_at": job[9].isoformat(), "updated_at": job[10].isoformat(),
             "clips": [{"start": c[0], "end": c[1], "score": float(c[2]) if c[2] is not None else None,
                        "reason": c[3], "position": c[4]} for c in clips]
@@ -317,3 +332,42 @@ def get_job(job_id: str, x_worker_secret: str = Header(default="")):
         raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Could not read job: {str(exc)[:300]}")
+
+
+@app.get("/download/{job_id}")
+def download_job(job_id: str, expires: int, sig: str):
+    now = int(time.time())
+    if expires < now or expires > now + 7200:
+        raise HTTPException(status_code=403, detail="Download link expired")
+    expected = hmac.new(
+        WORKER_API_SECRET.encode(),
+        f"{job_id}:{expires}".encode(),
+        hashlib.sha256
+    ).hexdigest()
+    if not WORKER_API_SECRET or not hmac.compare_digest(expected, sig):
+        raise HTTPException(status_code=403, detail="Invalid download signature")
+    with db() as conn:
+        row = conn.execute(
+            "SELECT status, output_storage_uri FROM twitch_highlights.jobs WHERE id = %s",
+            (job_id,)
+        ).fetchone()
+    if not row or row[0] != "completed" or not row[1]:
+        raise HTTPException(status_code=404, detail="Finished video not found")
+    fd, local_path = tempfile.mkstemp(prefix="oriant-highlights-", suffix=".mp4")
+    os.close(fd)
+    try:
+        env = os.environ.copy()
+        env["HF_TOKEN"] = HF_TOKEN
+        run(["hf", "buckets", "cp", row[1], local_path], env=env)
+        return FileResponse(
+            local_path,
+            media_type="video/mp4",
+            filename=f"oriant-highlights-{job_id}.mp4",
+            background=BackgroundTask(os.remove, local_path)
+        )
+    except Exception as exc:
+        try:
+            os.remove(local_path)
+        except OSError:
+            pass
+        raise HTTPException(status_code=502, detail=f"Could not retrieve output file: {str(exc)[:300]}")
