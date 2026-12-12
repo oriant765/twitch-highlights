@@ -47,6 +47,11 @@ def require_secret(value: str):
     if not WORKER_API_SECRET or value != WORKER_API_SECRET:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
+def client_hash(value: str) -> str:
+    if not value or len(value) != 36:
+        raise HTTPException(status_code=401, detail="Client key required")
+    return hashlib.sha256(value.encode()).hexdigest()
+
 def twitch_video_id(url: str) -> str:
     host = (urlparse(url).hostname or "").lower()
     if host not in {"twitch.tv", "www.twitch.tv", "m.twitch.tv"}:
@@ -269,8 +274,10 @@ def health():
 
 @app.post("/jobs", status_code=202)
 def create_job(payload: JobRequest, background: BackgroundTasks,
-               x_worker_secret: str = Header(default="")):
+               x_worker_secret: str = Header(default=""),
+               x_client_key: str = Header(default="")):
     require_secret(x_worker_secret)
+    owner_hash = client_hash(x_client_key)
     video_id = twitch_video_id(str(payload.vod_url))
     if payload.quality not in QUALITY_HEIGHTS:
         raise HTTPException(status_code=400, detail="quality must be 1080p, 720p or 480p")
@@ -281,9 +288,9 @@ def create_job(payload: JobRequest, background: BackgroundTasks,
         with db() as conn:
             conn.execute(
                 """INSERT INTO twitch_highlights.jobs
-                   (id, vod_url, twitch_video_id, status, target_percent, quality)
-                   VALUES (%s, %s, %s, 'queued', %s, %s)""",
-                (job_id, str(payload.vod_url), video_id, payload.target_percent, payload.quality)
+                   (id, vod_url, twitch_video_id, status, target_percent, quality, client_key_hash)
+                   VALUES (%s, %s, %s, 'queued', %s, %s, %s)""",
+                (job_id, str(payload.vod_url), video_id, payload.target_percent, payload.quality, owner_hash)
             )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Could not create job: {str(exc)[:300]}")
@@ -300,17 +307,46 @@ def make_download_url(job_id: str) -> str:
     domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "twitch-highlights-worker-production.up.railway.app")
     return f"https://{domain}/download/{job_id}?expires={expires}&sig={signature}"
 
-@app.get("/jobs/{job_id}")
-def get_job(job_id: str, x_worker_secret: str = Header(default="")):
+@app.get("/jobs")
+def list_jobs(x_worker_secret: str = Header(default=""),
+              x_client_key: str = Header(default="")):
     require_secret(x_worker_secret)
+    owner_hash = client_hash(x_client_key)
+    try:
+        with db() as conn:
+            rows = conn.execute(
+                """SELECT id, vod_url, status, target_percent, quality,
+                          source_duration_seconds, output_duration_seconds,
+                          output_storage_uri, error_message, created_at, updated_at
+                   FROM twitch_highlights.jobs
+                   WHERE client_key_hash = %s
+                   ORDER BY created_at DESC LIMIT 100""",
+                (owner_hash,)
+            ).fetchall()
+        return {"jobs": [{
+            "id": str(row[0]), "vod_url": row[1], "status": row[2],
+            "target_percent": row[3], "quality": row[4],
+            "source_duration_seconds": row[5], "output_duration_seconds": row[6],
+            "output_storage_uri": row[7], "error": row[8],
+            "download_url": make_download_url(str(row[0])) if row[2] == "completed" else None,
+            "created_at": row[9].isoformat(), "updated_at": row[10].isoformat()
+        } for row in rows]}
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Could not list jobs: {str(exc)[:300]}")
+
+@app.get("/jobs/{job_id}")
+def get_job(job_id: str, x_worker_secret: str = Header(default=""),
+            x_client_key: str = Header(default="")):
+    require_secret(x_worker_secret)
+    owner_hash = client_hash(x_client_key)
     try:
         with db() as conn:
             job = conn.execute(
                 """SELECT id, vod_url, status, target_percent, quality,
                           source_duration_seconds, output_duration_seconds,
                           output_storage_uri, error_message, created_at, updated_at
-                   FROM twitch_highlights.jobs WHERE id = %s""",
-                (job_id,)
+                   FROM twitch_highlights.jobs WHERE id = %s AND client_key_hash = %s""",
+                (job_id, owner_hash)
             ).fetchone()
             if not job:
                 raise HTTPException(status_code=404, detail="Job not found")
