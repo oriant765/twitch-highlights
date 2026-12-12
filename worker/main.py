@@ -356,6 +356,7 @@ def download_job(job_id: str, expires: int, sig: str):
         raise HTTPException(status_code=404, detail="Finished video not found")
     fd, local_path = tempfile.mkstemp(prefix="oriant-highlights-", suffix=".mp4")
     os.close(fd)
+    os.unlink(local_path)
     try:
         env = os.environ.copy()
         env["HF_TOKEN"] = HF_TOKEN
