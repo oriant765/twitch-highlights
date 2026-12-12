@@ -109,16 +109,16 @@ def prepare_groq_chunks(job_id, source: Path, duration: int, folder: Path, db_fn
     return len(core_ranges)
 
 
-def _quota_resume_time(events, limit_seconds):
+def _quota_resume_time(events, allowed_usage, window_seconds):
     used = sum(int(row[1]) for row in events)
-    if used <= limit_seconds:
+    if used <= allowed_usage:
         return None
     released = 0
     for requested_at, audio_seconds in events:
         released += int(audio_seconds)
-        if used - released <= limit_seconds:
-            return requested_at.timestamp() + 3600 if limit_seconds == HOURLY_AUDIO_BUDGET else requested_at.timestamp() + 86400
-    return time.time() + 3600
+        if used - released <= allowed_usage:
+            return requested_at.timestamp() + window_seconds
+    return time.time() + window_seconds
 
 
 def _reserve_audio(job_id, chunk_id, audio_seconds, db_fn):
@@ -136,10 +136,10 @@ def _reserve_audio(job_id, chunk_id, audio_seconds, db_fn):
         day_used = sum(int(row[1]) for row in day_events)
         due_times = []
         if hour_used + audio_seconds > HOURLY_AUDIO_BUDGET:
-            due = _quota_resume_time(hour_events, HOURLY_AUDIO_BUDGET - audio_seconds)
+            due = _quota_resume_time(hour_events, HOURLY_AUDIO_BUDGET - audio_seconds, 3600)
             due_times.append(due or time.time() + 3600)
         if day_used + audio_seconds > DAILY_AUDIO_BUDGET:
-            due = _quota_resume_time(day_events, DAILY_AUDIO_BUDGET - audio_seconds)
+            due = _quota_resume_time(day_events, DAILY_AUDIO_BUDGET - audio_seconds, 86400)
             due_times.append(due or time.time() + 86400)
         if due_times:
             resume_at = max(due_times)
@@ -224,10 +224,13 @@ def transcribe_pending_chunks(job_id, folder: Path, db_fn, download_fn):
                 resume_at = time.time() + delay
                 with db_fn() as conn:
                     conn.execute(
-                        """UPDATE twitch_highlights.transcription_chunks SET status = 'pending' WHERE id = %s;
-                           UPDATE twitch_highlights.jobs SET status = 'waiting_transcription',
+                        "UPDATE twitch_highlights.transcription_chunks SET status = 'pending' WHERE id = %s",
+                        (chunk_id,)
+                    )
+                    conn.execute(
+                        """UPDATE twitch_highlights.jobs SET status = 'waiting_transcription',
                              transcription_next_at = to_timestamp(%s), updated_at = now() WHERE id = %s""",
-                        (chunk_id, resume_at, job_id)
+                        (resume_at, job_id)
                     )
                 return None
             raise
