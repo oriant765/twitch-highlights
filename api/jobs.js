@@ -1,7 +1,12 @@
 export default async function handler(req, res) {
   const worker = process.env.WORKER_API_URL;
   const secret = process.env.WORKER_API_SECRET;
+  const clientKey = req.headers['x-client-key'];
   if (!worker || !secret) return res.status(503).json({ error: 'Обработчик видео ещё не настроен.' });
+  if (typeof clientKey !== 'string' || !/^[0-9a-f-]{36}$/i.test(clientKey)) {
+    return res.status(401).json({ error: 'Не найден ключ доступа к вашим проектам. Обновите страницу.' });
+  }
+  const headers = { 'x-worker-secret': secret, 'x-client-key': clientKey };
 
   if (req.method === 'POST') {
     const { vod_url, target_percent, quality } = req.body || {};
@@ -12,7 +17,7 @@ export default async function handler(req, res) {
     try {
       const upstream = await fetch(new URL('/jobs', worker), {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-worker-secret': secret },
+        headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify({ vod_url, target_percent: Number(target_percent), quality })
       });
       const data = await upstream.json().catch(() => ({}));
@@ -23,12 +28,12 @@ export default async function handler(req, res) {
   }
 
   if (req.method === 'GET') {
-    const id = typeof req.query?.id === 'string' ? req.query.id : '';
-    if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(400).json({ error: 'Некорректный ID задачи' });
+    const path = req.query?.list === '1' ? '/jobs' : (typeof req.query?.id === 'string' ? '/jobs/' + req.query.id : '');
+    if (!path || (path !== '/jobs' && !/^[0-9a-f-]{36}$/i.test(req.query.id))) {
+      return res.status(400).json({ error: 'Укажи корректный ID задачи или запроси список проектов' });
+    }
     try {
-      const upstream = await fetch(new URL('/jobs/' + id, worker), {
-        headers: { 'x-worker-secret': secret }
-      });
+      const upstream = await fetch(new URL(path, worker), { headers });
       const data = await upstream.json().catch(() => ({}));
       return res.status(upstream.status).json(data);
     } catch {
