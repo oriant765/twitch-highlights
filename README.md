@@ -25,7 +25,7 @@ Twitch VOD highlight pipeline.
 - The cron scheduler runs briefly every five minutes. It checks Neon itself and does not ping the worker unless a job is due.
 - Only submit videos you own or are explicitly authorized to download and edit.
 - This MVP downloads publicly accessible Twitch VODs without cookies. It does not bypass private/subscriber-only access, login controls, DRM, or Twitch restrictions.
-- Highlight selection remains a first-pass transcript heuristic (speech density and expressive words), not a multimodal game-event classifier. Review results before publishing.
+- The test branch uses a conversation-first transcript selector: dialogue cues, questions, and turn-like segment patterns receive stronger weight than isolated exclamations. Game-event clips receive pre-roll (up to 36 seconds) and post-roll (at least 24 seconds where duration allows), so the lead-up and outcome are more likely to remain visible. It is still transcript-driven, not a visual game-event detector; review results before publishing.
 - Hugging Face Bucket stays private. Do not expose `HF_TOKEN`, `DATABASE_URL`, `WORKER_API_SECRET`, or `GROQ_API_KEY` to the browser.
 
 ## Environment variables (main Railway worker)
