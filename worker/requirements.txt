@@ -3,5 +3,5 @@ uvicorn[standard]==0.34.0
 pydantic==2.10.4
 psycopg[binary]==3.2.3
 faster-whisper==1.1.0
-yt-dlp==2025.1.15
-huggingface_hub[cli]>=0.28.0
+yt-dlp>=2025.1.15
+huggingface_hub[cli]>=1.0.0
