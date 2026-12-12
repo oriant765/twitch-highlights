@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 
@@ -12,50 +12,68 @@ const statusLabels = {
   failed: 'Ошибка обработки'
 };
 
+function getClientKey() {
+  let key = localStorage.getItem('oriant_twitch_highlights_key');
+  if (!key) {
+    key = crypto.randomUUID();
+    localStorage.setItem('oriant_twitch_highlights_key', key);
+  }
+  return key;
+}
+
 function App() {
   const [url, setUrl] = useState('');
   const [target, setTarget] = useState(25);
   const [quality, setQuality] = useState('1080p');
   const [status, setStatus] = useState('idle');
   const [message, setMessage] = useState('');
-  const [job, setJob] = useState(null);
+  const [jobs, setJobs] = useState([]);
+  const [loadingHistory, setLoadingHistory] = useState(true);
+  const clientKey = useMemo(() => getClientKey(), []);
+
+  async function loadJobs() {
+    const res = await fetch('/api/jobs?list=1', { headers: { 'x-client-key': clientKey } });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Не удалось загрузить проекты');
+    setJobs(data.jobs || []);
+  }
 
   useEffect(() => {
-    if (!job?.id || ['completed', 'failed'].includes(job.status)) return;
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/jobs?list=1', { headers: { 'x-client-key': clientKey } });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Не удалось загрузить историю');
+        if (active) setJobs(data.jobs || []);
+      } catch (err) {
+        if (active) setMessage(err.message || 'Не удалось загрузить историю проектов.');
+      } finally {
+        if (active) setLoadingHistory(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [clientKey]);
+
+  const hasActiveJobs = jobs.some(j => !['completed', 'failed'].includes(j.status));
+  useEffect(() => {
+    if (!hasActiveJobs) return;
     let active = true;
     const poll = async () => {
       try {
-        const res = await fetch('/api/jobs?id=' + encodeURIComponent(job.id));
+        const res = await fetch('/api/jobs?list=1', { headers: { 'x-client-key': clientKey } });
         const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Не удалось получить статус');
-        if (!active) return;
-        setJob(data);
-        if (data.status === 'completed') {
-          setStatus('success');
-          setMessage('Готовое видео собрано и сохранено в приватном хранилище.');
-        } else if (data.status === 'failed') {
-          setStatus('error');
-          setMessage(data.error || 'Не удалось обработать VOD.');
-        } else {
-          setStatus('processing');
-          setMessage(statusLabels[data.status] || 'Обработка продолжается…');
-        }
-      } catch (err) {
-        if (active) {
-          setStatus('processing');
-          setMessage(err.message || 'Проверяем состояние задачи…');
-        }
-      }
+        if (!res.ok) throw new Error(data.error || 'Не удалось обновить статусы');
+        if (active) setJobs(data.jobs || []);
+      } catch {}
     };
-    poll();
     const timer = setInterval(poll, 12000);
     return () => { active = false; clearInterval(timer); };
-  }, [job?.id, job?.status]);
+  }, [hasActiveJobs, clientKey]);
 
   async function submit(e) {
     e.preventDefault();
     setMessage('');
-    setJob(null);
     if (!/^https?:\/\/(www\.)?twitch\.tv\/(videos\/\d+|[a-zA-Z0-9_]+\/video\/\d+)/.test(url.trim())) {
       setStatus('error'); setMessage('Вставь корректную ссылку на Twitch VOD.'); return;
     }
@@ -63,34 +81,32 @@ function App() {
     try {
       const res = await fetch('/api/jobs', {
         method: 'POST',
-        headers: {'Content-Type':'application/json'},
+        headers: {'Content-Type':'application/json', 'x-client-key': clientKey},
         body: JSON.stringify({ vod_url:url.trim(), target_percent:target, quality })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || data.error || 'Не удалось создать задачу');
-      setJob(data);
       setStatus('processing');
-      setMessage('Задача создана. Начинаем обработку.');
+      setMessage('Задача создана на сервере. Можно закрыть сайт — обработка продолжится.');
+      setUrl('');
+      await loadJobs();
     } catch (err) {
       setStatus('error');
       setMessage(err.message || 'Сервис временно недоступен.');
     }
   }
 
-  const sourceDuration = job?.source_duration_seconds
-    ? Math.round(job.source_duration_seconds / 60) + ' мин.'
-    : null;
-  const outputDuration = job?.output_duration_seconds
-    ? Math.round(job.output_duration_seconds / 60) + ' мин.'
-    : null;
+  const activeCount = jobs.filter(j => !['completed', 'failed'].includes(j.status)).length;
+  const formatDuration = value => value ? Math.round(value / 60) + ' мин.' : '—';
+  const formatDate = value => value ? new Date(value).toLocaleString('ru-RU') : '';
 
   return <main className="shell">
     <nav className="nav"><a className="brand" href="#"><span className="brand-mark">O</span> ORIANT <span className="muted">/ LABS</span></a><span className="nav-tag"><i/> TWITCH HIGHLIGHTS</span></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты.<br/><em>Без ручного монтажа.</em></h1>
-      <p className="lead">Добавь ссылку на Twitch VOD — сервис найдёт выразительные моменты, выберет фрагменты и соберёт одно готовое видео.</p>
-      <div className="stats"><div><b>20–30%</b><small>ДЛИТЕЛЬНОСТЬ ИТОГА</small></div><div><b>AI</b><small>АНАЛИЗ РЕЧИ</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
+      <p className="lead">Добавь ссылку на Twitch VOD — сервис найдёт выразительные моменты, выберет фрагменты и соберёт одно готовое видео. Обработка выполняется на сервере и не зависит от открытой вкладки.</p>
+      <div className="stats"><div><b>20–30%</b><small>ДЛИТЕЛЬНОСТЬ ИТОГА</small></div><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
     </section>
     <section className="panel">
       <div className="panel-head"><div><span className="step">01</span><h2>Новый проект</h2></div><span className="private">● PRIVATE PROCESSING</span></div>
@@ -101,18 +117,21 @@ function App() {
           <div className="option"><label>ДЛИТЕЛЬНОСТЬ ГОТОВОГО ВИДЕО</label><div className="range-line"><input type="range" min="20" max="30" value={target} onChange={e=>setTarget(+e.target.value)}/><strong>{target}%</strong></div><small>От исходного стрима</small></div>
           <div className="option"><label>КАЧЕСТВО</label><select value={quality} onChange={e=>setQuality(e.target.value)}><option>1080p</option><option>720p</option><option>480p</option></select><small>Выходной MP4</small></div>
         </div>
-        <button className="submit" disabled={status==='loading' || status==='processing'}>{status==='loading'?'СОЗДАЁМ ЗАДАЧУ…':status==='processing'?'ИДЁТ ОБРАБОТКА…':'ПОДГОТОВИТЬ НАРЕЗКУ'} <span>↗</span></button>
-        {message && <div className={'notice '+(status==='success'?'success':status==='error'?'error':'processing')}>
-          <strong>{job?.status ? (statusLabels[job.status] || message) : message}</strong>
-          {job?.id && <div className="jobid">ID задачи: {job.id}</div>}
-          {job?.status && <div className="jobid">Этап: {job.status}</div>}
-          {sourceDuration && <div className="jobid">Исходный стрим: {sourceDuration}</div>}
-          {outputDuration && <div className="jobid">Итоговое видео: {outputDuration}</div>}
-          {job?.error && <div className="jobid">{job.error}</div>}
-          {job?.output_storage_uri && <div className="jobid">Файл сохранён в приватном Hugging Face Bucket.</div>}{job?.download_url && <a className="download-link" href={job.download_url}>СКАЧАТЬ ГОТОВОЕ ВИДЕО ↗</a>}
-        </div>}
+        <button className="submit" disabled={status==='loading' || status==='processing' && !jobs.every(j=>['completed','failed'].includes(j.status))}>{status==='loading'?'СОЗДАЁМ ЗАДАЧУ…':'ПОДГОТОВИТЬ НАРЕЗКУ'} <span>↗</span></button>
+        {message && <div className={'notice '+(status==='error'?'error':'processing')}><strong>{message}</strong></div>}
       </form>
-      <p className="disclaimer">Обрабатывай только видео, на использование которых у тебя есть права. Сейчас поддерживаются публично доступные Twitch VOD; приватные видео и доступ по cookies не обходятся.</p>
+      <p className="disclaimer">Закрытие сайта или браузера не останавливает задачу: её выполняет Railway worker. Продолжительность зависит от размера VOD и доступных ресурсов сервера. Обрабатывай только видео, на использование которых у тебя есть права. Поддерживаются публично доступные Twitch VOD.</p>
+    </section>
+    <section className="history">
+      <div className="history-head"><div><span className="step">02</span><h2>Мои проекты</h2></div><span className="history-count">{activeCount} В РАБОТЕ · {jobs.length} ВСЕГО</span></div>
+      {loadingHistory ? <div className="empty">Загружаем сохранённые проекты…</div> : jobs.length === 0 ? <div className="empty">Пока нет проектов. Создай первую нарезку — она появится здесь и останется доступна при следующем посещении.</div> :
+        <div className="job-list">{jobs.map(job => <article className="job-card" key={job.id}>
+          <div className="job-top"><div><strong>{job.vod_url?.split('/').filter(Boolean).pop() || 'Twitch VOD'}</strong><small>{formatDate(job.created_at)}</small></div><span className={'status-pill '+job.status}>{statusLabels[job.status] || job.status}</span></div>
+          <div className="job-meta"><span>Цель: {job.target_percent}%</span><span>{job.quality}</span><span>Исходник: {formatDuration(job.source_duration_seconds)}</span><span>Итог: {formatDuration(job.output_duration_seconds)}</span></div>
+          {job.status !== 'completed' && job.status !== 'failed' && <div className="job-progress"><span/></div>}
+          {job.error && <p className="job-error">{job.error}</p>}
+          {job.status === 'completed' && job.download_url && <div className="result-actions"><video controls preload="none" src={job.download_url}/><a className="download-link" href={job.download_url}>СКАЧАТЬ ГОТОВОЕ ВИДЕО ↗</a></div>}
+        </article>)}</div>}
     </section>
     <footer><span>© 2026 ORIANT</span><span>VIDEO AUTOMATION SYSTEM <i/></span></footer>
   </main>;
