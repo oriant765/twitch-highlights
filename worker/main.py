@@ -153,7 +153,7 @@ def select_highlights(transcript, duration: int, target_seconds: int):
         r"\b(умер|умерла|умираю|смерть|погиб|погибла|убил|убили|убит|"
         r"сдох|килл|застрел|взорвал|взрыв|упал|падение|крипер|дракон|"
         r"death|died|dying|dead|kill|killed|killing|fell|falling|"
-        r"explod\\w*|creeper|ender dragon|boss fight|clutch|"
+        r"explod\w*|creeper|ender dragon|boss fight|clutch|"
         r"last heart|one heart|final hit)\b",
         re.IGNORECASE
     )
