@@ -5,7 +5,8 @@ import './style.css';
 const statusLabels = {
   queued: 'В очереди',
   downloading: 'Загрузка исходного VOD',
-  analyzing: 'AI анализирует речь и выбирает моменты',
+  analyzing: 'Groq Whisper распознаёт речь и выбирает моменты',
+  waiting_transcription: 'Ожидание следующего окна Groq — продолжим автоматически',
   rendering: 'Собираем итоговое видео',
   uploading: 'Сохраняем файлы в приватное хранилище',
   completed: 'Готово',
