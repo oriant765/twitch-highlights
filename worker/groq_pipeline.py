@@ -13,7 +13,7 @@ logger = logging.getLogger("twitch-highlights-groq")
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "whisper-large-v3-turbo")
-MAX_FILE_BYTES = 24 * 1024 * 1024
+MAX_FILE_BYTES = 24_000_000
 HOURLY_AUDIO_BUDGET = 6600
 DAILY_AUDIO_BUDGET = 27000
 CHUNK_TARGET_SECONDS = 650
@@ -113,11 +113,10 @@ def _quota_resume_time(events, allowed_usage, window_seconds):
     used = sum(int(row[1]) for row in events)
     if used <= allowed_usage:
         return None
-    released = 0
-    for requested_at, audio_seconds in events:
-        released += int(audio_seconds)
-        if used - released <= allowed_usage:
-            return requested_at.timestamp() + window_seconds
+    # Use batch windows: after the cap is reached, wait until one hour after
+    # the last request so the previous batch has fully left the rolling window.
+    if events:
+        return events[-1][0].timestamp() + window_seconds
     return time.time() + window_seconds
 
 
