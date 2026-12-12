@@ -19,6 +19,7 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
+from groq_pipeline import prepare_groq_chunks, transcribe_pending_chunks
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("twitch-highlights-worker")
@@ -104,6 +105,16 @@ def upload_to_hf(local_path: Path, remote_uri: str):
     env["HF_TOKEN"] = HF_TOKEN
     run(["hf", "buckets", "cp", str(local_path), remote_uri], env=env)
 
+def download_from_hf(remote_uri: str, local_path: Path):
+    if not HF_TOKEN:
+        raise RuntimeError("HF_TOKEN is not configured")
+    env = os.environ.copy()
+    env["HF_TOKEN"] = HF_TOKEN
+    run(["hf", "buckets", "cp", remote_uri, str(local_path)], env=env)
+    if not local_path.exists() or local_path.stat().st_size == 0:
+        raise RuntimeError("Не удалось скачать файл из Hugging Face Bucket")
+
+
 def download_vod(url: str, folder: Path) -> Path:
     output = folder / "source.%(ext)s"
     run([
@@ -128,28 +139,7 @@ def probe_duration(path: Path) -> int:
     ])
     return max(1, int(float(value)))
 
-def analyze_transcript(source: Path, duration: int, target_seconds: int, folder: Path):
-    from faster_whisper import WhisperModel
-
-    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-    segments, info = model.transcribe(
-        str(source), beam_size=1, vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500}
-    )
-    transcript = []
-    for seg in segments:
-        text = (seg.text or "").strip()
-        if text:
-            transcript.append({"start": float(seg.start), "end": float(seg.end), "text": text})
-    if not transcript:
-        raise RuntimeError("Speech recognition returned no transcript; cannot select highlights")
-
-    transcript_path = folder / "transcript.json"
-    transcript_path.write_text(json.dumps({
-        "language": getattr(info, "language", None),
-        "segments": transcript
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-
+def select_highlights(transcript, duration: int, target_seconds: int):
     # Score overlapping 60-second windows. Speech density and expressive phrases
     # are used as a transparent first-pass ranking signal.
     window = min(60, max(20, duration // 20))
@@ -169,8 +159,6 @@ def analyze_transcript(source: Path, duration: int, target_seconds: int, folder:
     if not candidates:
         candidates = [{"start": 0, "end": duration, "score": 1.0, "reason": "fallback"}]
 
-    # Select the strongest non-overlapping moments until the requested output
-    # duration is reached, then restore chronological order for editing.
     selected = []
     used = 0
     for item in sorted(candidates, key=lambda x: x["score"], reverse=True):
@@ -197,7 +185,8 @@ def analyze_transcript(source: Path, duration: int, target_seconds: int, folder:
             used += end - start
     if not selected:
         raise RuntimeError("Could not select any highlight segments")
-    return sorted(selected, key=lambda x: x["start"]), transcript_path
+    return sorted(selected, key=lambda x: x["start"])
+
 
 def render_video(source: Path, clips, quality: str, folder: Path) -> tuple[Path, int]:
     height = QUALITY_HEIGHTS[quality]
@@ -238,6 +227,40 @@ def keep_worker_awake(stop_event: threading.Event):
         if stop_event.is_set():
             break
 
+def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: int,
+               quality: str, folder: Path, transcript):
+    transcript_path = folder / "transcript.json"
+    transcript_path.write_text(json.dumps({
+        "language": "auto",
+        "model": os.getenv("GROQ_MODEL", "whisper-large-v3-turbo"),
+        "segments": transcript
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    transcript_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/transcript.json"
+    upload_to_hf(transcript_path, transcript_uri)
+    store_asset(job_id, "transcript", transcript_uri, "application/json", transcript_path.stat().st_size)
+
+    target_seconds = max(1, target_seconds)
+    clips = select_highlights(transcript, source_duration, target_seconds)
+    with db() as conn:
+        conn.execute("DELETE FROM twitch_highlights.clips WHERE job_id = %s", (job_id,))
+        for position, clip in enumerate(clips, 1):
+            conn.execute(
+                """INSERT INTO twitch_highlights.clips
+                   (job_id, start_seconds, end_seconds, score, reason, position)
+                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                (job_id, int(clip["start"]), int(clip["end"]), clip["score"], clip["reason"], position)
+            )
+
+    set_job(job_id, "rendering")
+    output, output_duration = render_video(source, clips, quality, folder)
+    set_job(job_id, "uploading")
+    output_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/highlights.mp4"
+    upload_to_hf(output, output_uri)
+    store_asset(job_id, "final_video", output_uri, "video/mp4", output.stat().st_size)
+    set_job(job_id, "completed", output_duration_seconds=output_duration,
+            output_storage_uri=output_uri, error_message=None)
+
+
 def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
     job_id = str(job_id)
     stop_heartbeat = threading.Event()
@@ -246,6 +269,8 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
     try:
         if not DATABASE_URL or not HF_TOKEN:
             raise RuntimeError("DATABASE_URL and HF_TOKEN must be configured")
+        if not os.getenv("GROQ_API_KEY"):
+            raise RuntimeError("GROQ_API_KEY не настроен в Railway")
         if quality not in QUALITY_HEIGHTS:
             raise RuntimeError("Unsupported output quality")
         with tempfile.TemporaryDirectory(prefix=f"th-{job_id[:8]}-") as temp:
@@ -260,29 +285,12 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
                     source_storage_uri=source_uri)
             store_asset(job_id, "source_vod", source_uri, "video/mp4", source.stat().st_size)
 
-            clips, transcript_path = analyze_transcript(source, source_duration, target_seconds, folder)
-            transcript_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/transcript.json"
-            upload_to_hf(transcript_path, transcript_uri)
-            store_asset(job_id, "transcript", transcript_uri, "application/json", transcript_path.stat().st_size)
-
-            with db() as conn:
-                conn.execute("DELETE FROM twitch_highlights.clips WHERE job_id = %s", (job_id,))
-                for position, clip in enumerate(clips, 1):
-                    conn.execute(
-                        """INSERT INTO twitch_highlights.clips
-                           (job_id, start_seconds, end_seconds, score, reason, position)
-                           VALUES (%s, %s, %s, %s, %s, %s)""",
-                        (job_id, int(clip["start"]), int(clip["end"]), clip["score"], clip["reason"], position)
-                    )
-
-            set_job(job_id, "rendering")
-            output, output_duration = render_video(source, clips, quality, folder)
-            set_job(job_id, "uploading")
-            output_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/highlights.mp4"
-            upload_to_hf(output, output_uri)
-            store_asset(job_id, "final_video", output_uri, "video/mp4", output.stat().st_size)
-            set_job(job_id, "completed", output_duration_seconds=output_duration,
-                    output_storage_uri=output_uri, error_message=None)
+            prepare_groq_chunks(job_id, source, source_duration, folder, db, upload_to_hf)
+            transcript = transcribe_pending_chunks(job_id, folder, db, download_from_hf)
+            if transcript is None:
+                logger.info("Job %s paused until its next Groq quota window", job_id)
+                return
+            finish_job(job_id, source, source_duration, target_seconds, quality, folder, transcript)
     except Exception as exc:
         logger.exception("Job %s failed; stopping keepalive and marking job failed", job_id)
         try:
@@ -290,26 +298,91 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
         except Exception:
             logger.exception("Could not persist failed status for job %s", job_id)
     finally:
-        # Stop self-requests on both success and failure so Railway can sleep
-        # as soon as the job has no more work to do.
         stop_heartbeat.set()
         heartbeat.join(timeout=6)
         if heartbeat.is_alive():
             logger.warning("Keepalive thread for job %s did not stop within 6 seconds", job_id)
+
+
+def resume_job(job_id: str):
+    job_id = str(job_id)
+    stop_heartbeat = threading.Event()
+    heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat,), daemon=True)
+    heartbeat.start()
+    try:
+        with db() as conn:
+            row = conn.execute(
+                """SELECT source_duration_seconds, target_percent, quality, source_storage_uri
+                   FROM twitch_highlights.jobs WHERE id = %s""",
+                (job_id,)
+            ).fetchone()
+        if not row or not row[0] or not row[3]:
+            raise RuntimeError("Не найдены исходный VOD или длительность задачи")
+        source_duration, target_percent, quality, source_uri = row
+        target_seconds = max(1, int(source_duration * target_percent / 100))
+        with tempfile.TemporaryDirectory(prefix=f"th-resume-{job_id[:8]}-") as temp:
+            folder = Path(temp)
+            transcript = transcribe_pending_chunks(job_id, folder, db, download_from_hf)
+            if transcript is None:
+                logger.info("Job %s remains paused for the next Groq quota window", job_id)
+                return
+            source = folder / "source.mp4"
+            download_from_hf(source_uri, source)
+            set_job(job_id, "analyzing")
+            finish_job(job_id, source, source_duration, target_seconds, quality, folder, transcript)
+    except Exception as exc:
+        logger.exception("Resumed job %s failed", job_id)
+        try:
+            set_job(job_id, "failed", error_message=str(exc)[:4000])
+        except Exception:
+            logger.exception("Could not persist failed status for resumed job %s", job_id)
+    finally:
+        stop_heartbeat.set()
+        heartbeat.join(timeout=6)
+        if heartbeat.is_alive():
+            logger.warning("Keepalive thread for resumed job %s did not stop within 6 seconds", job_id)
+
 
 @app.get("/internal/keepalive")
 def internal_keepalive(x_worker_secret: str = Header(default="")):
     require_secret(x_worker_secret)
     return {"ok": True}
 
+
+@app.post("/internal/resume-due")
+def resume_due(background: BackgroundTasks, x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT id FROM twitch_highlights.jobs
+               WHERE status = 'waiting_transcription'
+                 AND transcription_next_at IS NOT NULL
+                 AND transcription_next_at <= now()
+               ORDER BY transcription_next_at
+               LIMIT 3
+               FOR UPDATE SKIP LOCKED"""
+        ).fetchall()
+        job_ids = [str(row[0]) for row in rows]
+        for job_id in job_ids:
+            conn.execute(
+                """UPDATE twitch_highlights.jobs
+                   SET status = 'analyzing', transcription_next_at = NULL, updated_at = now()
+                   WHERE id = %s""",
+                (job_id,)
+            )
+    for job_id in job_ids:
+        background.add_task(resume_job, job_id)
+    return {"queued": len(job_ids)}
+
 @app.get("/health")
 def health():
     return {
         "ok": True,
         "service": "twitch-highlights-worker",
-        "pipeline": "whisper-ffmpeg-hf",
+        "pipeline": "groq-whisper-ffmpeg-hf",
         "database_configured": bool(DATABASE_URL),
         "hf_configured": bool(HF_TOKEN),
+        "groq_configured": bool(os.getenv("GROQ_API_KEY")),
     }
 
 @app.post("/jobs", status_code=202)
