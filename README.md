@@ -13,7 +13,7 @@ Twitch VOD highlight pipeline (first working MVP).
 2. Worker creates a job in Neon and downloads the publicly accessible VOD.
 3. faster-whisper creates a transcript; the first-pass ranker scores speech density and expressive phrases.
 4. The worker selects non-overlapping moments up to the requested duration, renders them with FFmpeg, and uploads source, transcript, and final MP4 to the private HF Bucket.
-5. Job state and selected clips are stored in the dedicated `twitch_highlights` schema.
+5. Job state and selected clips are stored in the dedicated `twitch_highlights` schema. Completed jobs return a signed, two-hour download link that streams the MP4 from the private bucket.
 
 ## Important limits
 - Only submit videos you own or are explicitly authorized to download and edit.
