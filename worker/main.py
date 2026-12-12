@@ -1,26 +1,319 @@
-import os, re, uuid
-from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel, HttpUrl, Field
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+from urllib.parse import urlparse
 
-app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.1.0")
+import psycopg
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field, HttpUrl
+
+app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.0")
 WORKER_API_SECRET = os.getenv("WORKER_API_SECRET", "")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+HF_TOKEN = os.getenv("HF_TOKEN", "")
+HF_BUCKET = os.getenv("HF_BUCKET", "oriant765/twitch-highlights-vods")
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
+MAX_DOWNLOAD_GB = float(os.getenv("MAX_DOWNLOAD_GB", "18"))
+QUALITY_HEIGHTS = {"1080p": 1080, "720p": 720, "480p": 480}
+HIGHLIGHT_WORDS = {
+    "wow", "what", "no", "yes", "omg", "crazy", "insane", "amazing",
+    "unbelievable", "lets go", "let's go", "nice", "clutch", "gg",
+    "боже", "ого", "ничего", "жесть", "капец", "офигеть", "невероятно",
+    "красиво", "изи", "победа", "ура", "ахах", "хаха", "лол", "нет",
+    "да ладно", "что", "вот это", "погнали", "есть"
+}
 
 class JobRequest(BaseModel):
     vod_url: HttpUrl
-    target_percent: int = Field(ge=20, le=30)
+    target_percent: int = Field(default=25, ge=20, le=30)
     quality: str = "1080p"
+
+def db():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not configured")
+    return psycopg.connect(DATABASE_URL, connect_timeout=15)
+
+def require_secret(value: str):
+    if not WORKER_API_SECRET or value != WORKER_API_SECRET:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+def twitch_video_id(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if host not in {"twitch.tv", "www.twitch.tv", "m.twitch.tv"}:
+        raise HTTPException(status_code=400, detail="Only Twitch VOD links are supported")
+    match = re.search(r"/(?:videos/|[^/]+/video/)(\d+)", urlparse(url).path)
+    if not match:
+        raise HTTPException(status_code=400, detail="Invalid Twitch VOD URL")
+    return match.group(1)
+
+def run(cmd, **kwargs):
+    proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+    if proc.returncode:
+        raise RuntimeError((proc.stderr or proc.stdout or "Command failed")[-4000:])
+    return proc.stdout.strip()
+
+def set_job(job_id, status, **fields):
+    allowed = {
+        "source_duration_seconds", "output_duration_seconds",
+        "source_storage_uri", "output_storage_uri", "error_message"
+    }
+    fields = {k: v for k, v in fields.items() if k in allowed}
+    assignments = ["status = %s", "updated_at = now()"]
+    values = [status]
+    for key, value in fields.items():
+        assignments.append(f"{key} = %s")
+        values.append(value)
+    values.append(job_id)
+    with db() as conn:
+        conn.execute(f"UPDATE twitch_highlights.jobs SET {', '.join(assignments)} WHERE id = %s", values)
+
+def store_asset(job_id, asset_type, uri, content_type=None, size_bytes=None):
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO twitch_highlights.assets
+               (job_id, asset_type, storage_uri, content_type, size_bytes)
+               VALUES (%s, %s, %s, %s, %s)""",
+            (job_id, asset_type, uri, content_type, size_bytes)
+        )
+
+def upload_to_hf(local_path: Path, remote_uri: str):
+    if not HF_TOKEN:
+        raise RuntimeError("HF_TOKEN is not configured")
+    env = os.environ.copy()
+    env["HF_TOKEN"] = HF_TOKEN
+    run(["hf", "buckets", "cp", str(local_path), remote_uri], env=env)
+
+def download_vod(url: str, folder: Path) -> Path:
+    output = folder / "source.%(ext)s"
+    run([
+        "yt-dlp", "--no-playlist", "--no-warnings",
+        "--format", "best[height<=1080]/best",
+        "--merge-output-format", "mp4",
+        "--output", str(output),
+        url
+    ])
+    files = [p for p in folder.glob("source.*") if p.is_file() and p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+    if not files:
+        raise RuntimeError("Twitch did not provide a downloadable public VOD. Upload support will be added separately.")
+    source = files[0]
+    if source.stat().st_size > MAX_DOWNLOAD_GB * 1024**3:
+        raise RuntimeError(f"VOD is larger than the configured {MAX_DOWNLOAD_GB:g} GB processing limit")
+    return source
+
+def probe_duration(path: Path) -> int:
+    value = run([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path)
+    ])
+    return max(1, int(float(value)))
+
+def analyze_transcript(source: Path, duration: int, target_seconds: int, folder: Path):
+    from faster_whisper import WhisperModel
+
+    model = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    segments, info = model.transcribe(
+        str(source), beam_size=1, vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 500}
+    )
+    transcript = []
+    for seg in segments:
+        text = (seg.text or "").strip()
+        if text:
+            transcript.append({"start": float(seg.start), "end": float(seg.end), "text": text})
+    if not transcript:
+        raise RuntimeError("Speech recognition returned no transcript; cannot select highlights")
+
+    transcript_path = folder / "transcript.json"
+    transcript_path.write_text(json.dumps({
+        "language": getattr(info, "language", None),
+        "segments": transcript
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Score overlapping 60-second windows. Speech density and expressive phrases
+    # are used as a transparent first-pass ranking signal.
+    window = min(60, max(20, duration // 20))
+    step = max(15, window // 2)
+    candidates = []
+    for start in range(0, max(1, duration - window + 1), step):
+        end = min(duration, start + window)
+        parts = [s for s in transcript if s["end"] > start and s["start"] < end]
+        words = sum(len(s["text"].split()) for s in parts)
+        text = " ".join(s["text"].lower() for s in parts)
+        phrase_hits = sum(1 for phrase in HIGHLIGHT_WORDS if phrase in text)
+        punctuation = text.count("!") + text.count("?")
+        density = words / max(1, end - start)
+        score = (density * 1.8) + (phrase_hits * 2.4) + (punctuation * 0.12)
+        candidates.append({"start": start, "end": end, "score": round(score, 3),
+                           "reason": f"{phrase_hits} expressive phrases; {density:.1f} words/sec"})
+    if not candidates:
+        candidates = [{"start": 0, "end": duration, "score": 1.0, "reason": "fallback"}]
+
+    # Select the strongest non-overlapping moments until the requested output
+    # duration is reached, then restore chronological order for editing.
+    selected = []
+    used = 0
+    for item in sorted(candidates, key=lambda x: x["score"], reverse=True):
+        if any(not (item["end"] <= old["start"] or item["start"] >= old["end"]) for old in selected):
+            continue
+        remaining = target_seconds - used
+        if remaining <= 0:
+            break
+        chosen = dict(item)
+        chosen["end"] = min(chosen["end"], chosen["start"] + remaining)
+        if chosen["end"] <= chosen["start"]:
+            continue
+        selected.append(chosen)
+        used += chosen["end"] - chosen["start"]
+    if used < target_seconds:
+        for start in range(0, duration, window):
+            remaining = target_seconds - used
+            if remaining <= 0:
+                break
+            end = min(duration, start + min(window, remaining))
+            if end <= start or any(not (end <= old["start"] or start >= old["end"]) for old in selected):
+                continue
+            selected.append({"start": start, "end": end, "score": 0.1, "reason": "coverage fallback"})
+            used += end - start
+    if not selected:
+        raise RuntimeError("Could not select any highlight segments")
+    return sorted(selected, key=lambda x: x["start"]), transcript_path
+
+def render_video(source: Path, clips, quality: str, folder: Path) -> tuple[Path, int]:
+    height = QUALITY_HEIGHTS[quality]
+    parts = []
+    for index, clip in enumerate(clips, 1):
+        part = folder / f"clip_{index:04d}.mp4"
+        run([
+            "ffmpeg", "-y", "-ss", str(clip["start"]), "-i", str(source),
+            "-t", str(clip["end"] - clip["start"]),
+            "-vf", f"scale=-2:{height}:force_original_aspect_ratio=decrease",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+            str(part)
+        ])
+        parts.append(part)
+    concat_file = folder / "concat.txt"
+    concat_file.write_text("".join(f"file '{p.as_posix()}'\n" for p in parts), encoding="utf-8")
+    output = folder / "highlights.mp4"
+    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file),
+         "-c", "copy", "-movflags", "+faststart", str(output)])
+    return output, probe_duration(output)
+
+def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
+    job_id = str(job_id)
+    try:
+        if not DATABASE_URL or not HF_TOKEN:
+            raise RuntimeError("DATABASE_URL and HF_TOKEN must be configured")
+        if quality not in QUALITY_HEIGHTS:
+            raise RuntimeError("Unsupported output quality")
+        with tempfile.TemporaryDirectory(prefix=f"th-{job_id[:8]}-") as temp:
+            folder = Path(temp)
+            set_job(job_id, "downloading", error_message=None)
+            source = download_vod(vod_url, folder)
+            source_duration = probe_duration(source)
+            target_seconds = max(1, int(source_duration * target_percent / 100))
+            source_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/source{source.suffix.lower()}"
+            upload_to_hf(source, source_uri)
+            set_job(job_id, "analyzing", source_duration_seconds=source_duration,
+                    source_storage_uri=source_uri)
+            store_asset(job_id, "source_vod", source_uri, "video/mp4", source.stat().st_size)
+
+            clips, transcript_path = analyze_transcript(source, source_duration, target_seconds, folder)
+            transcript_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/transcript.json"
+            upload_to_hf(transcript_path, transcript_uri)
+            store_asset(job_id, "transcript", transcript_uri, "application/json", transcript_path.stat().st_size)
+
+            with db() as conn:
+                conn.execute("DELETE FROM twitch_highlights.clips WHERE job_id = %s", (job_id,))
+                for position, clip in enumerate(clips, 1):
+                    conn.execute(
+                        """INSERT INTO twitch_highlights.clips
+                           (job_id, start_seconds, end_seconds, score, reason, position)
+                           VALUES (%s, %s, %s, %s, %s, %s)""",
+                        (job_id, int(clip["start"]), int(clip["end"]), clip["score"], clip["reason"], position)
+                    )
+
+            set_job(job_id, "rendering")
+            output, output_duration = render_video(source, clips, quality, folder)
+            set_job(job_id, "uploading")
+            output_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/highlights.mp4"
+            upload_to_hf(output, output_uri)
+            store_asset(job_id, "final_video", output_uri, "video/mp4", output.stat().st_size)
+            set_job(job_id, "completed", output_duration_seconds=output_duration,
+                    output_storage_uri=output_uri, error_message=None)
+    except Exception as exc:
+        try:
+            set_job(job_id, "failed", error_message=str(exc)[:4000])
+        except Exception:
+            pass
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "twitch-highlights-worker", "pipeline": "scaffold"}
+    return {
+        "ok": True,
+        "service": "twitch-highlights-worker",
+        "pipeline": "whisper-ffmpeg-hf",
+        "database_configured": bool(DATABASE_URL),
+        "hf_configured": bool(HF_TOKEN),
+    }
 
-@app.post("/jobs", status_code=503)
-def create_job(payload: JobRequest, x_worker_secret: str = Header(default="")):
-    if not WORKER_API_SECRET or x_worker_secret != WORKER_API_SECRET:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    # Deliberately fail closed until the download, highlight-selection and HF storage
-    # credentials are configured. Do not claim a job has started when it has not.
-    raise HTTPException(
-        status_code=503,
-        detail="Video processing is not configured yet. Add Twitch access and Hugging Face storage before accepting jobs."
-    )
+@app.post("/jobs", status_code=202)
+def create_job(payload: JobRequest, background: BackgroundTasks,
+               x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    video_id = twitch_video_id(str(payload.vod_url))
+    if payload.quality not in QUALITY_HEIGHTS:
+        raise HTTPException(status_code=400, detail="quality must be 1080p, 720p or 480p")
+    if not DATABASE_URL or not HF_TOKEN:
+        raise HTTPException(status_code=503, detail="Worker storage/database credentials are missing")
+    job_id = str(uuid.uuid4())
+    try:
+        with db() as conn:
+            conn.execute(
+                """INSERT INTO twitch_highlights.jobs
+                   (id, vod_url, twitch_video_id, status, target_percent, quality)
+                   VALUES (%s, %s, %s, 'queued', %s, %s)""",
+                (job_id, str(payload.vod_url), video_id, payload.target_percent, payload.quality)
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Could not create job: {str(exc)[:300]}")
+    background.add_task(process_job, job_id, str(payload.vod_url), payload.target_percent, payload.quality)
+    return {"id": job_id, "status": "queued", "target_percent": payload.target_percent}
+
+@app.get("/jobs/{job_id}")
+def get_job(job_id: str, x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    try:
+        with db() as conn:
+            job = conn.execute(
+                """SELECT id, vod_url, status, target_percent, quality,
+                          source_duration_seconds, output_duration_seconds,
+                          output_storage_uri, error_message, created_at, updated_at
+                   FROM twitch_highlights.jobs WHERE id = %s""",
+                (job_id,)
+            ).fetchone()
+            if not job:
+                raise HTTPException(status_code=404, detail="Job not found")
+            clips = conn.execute(
+                """SELECT start_seconds, end_seconds, score, reason, position
+                   FROM twitch_highlights.clips WHERE job_id = %s ORDER BY position""",
+                (job_id,)
+            ).fetchall()
+        return {
+            "id": str(job[0]), "vod_url": job[1], "status": job[2],
+            "target_percent": job[3], "quality": job[4],
+            "source_duration_seconds": job[5], "output_duration_seconds": job[6],
+            "output_storage_uri": job[7], "error": job[8],
+            "created_at": job[9].isoformat(), "updated_at": job[10].isoformat(),
+            "clips": [{"start": c[0], "end": c[1], "score": float(c[2]) if c[2] is not None else None,
+                       "reason": c[3], "position": c[4]} for c in clips]
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Could not read job: {str(exc)[:300]}")
