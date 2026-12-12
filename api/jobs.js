@@ -10,7 +10,7 @@ export default async function handler(req, res) {
 
   if (req.method === 'POST') {
     const { vod_url, target_percent, quality } = req.body || {};
-    const twitchUrl = /^https?:\\/\\/(www\\.)?twitch\\.tv\\/(videos\\/\\d+|[a-zA-Z0-9_]+\\/video\\/\\d+)/;
+    const twitchUrl = /^https?:\/\/(www\.)?twitch\.tv\/(videos\/\d+|[a-zA-Z0-9_]+\/video\/\d+)/;
     if (typeof vod_url !== 'string' || !twitchUrl.test(vod_url)) return res.status(400).json({ error: 'Некорректная ссылка на Twitch VOD' });
     if (![20,21,22,23,24,25,26,27,28,29,30].includes(Number(target_percent))) return res.status(400).json({ error: 'target_percent должен быть от 20 до 30' });
     if (!['1080p','720p','480p'].includes(quality)) return res.status(400).json({ error: 'Неподдерживаемое качество' });
