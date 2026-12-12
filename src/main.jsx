@@ -56,9 +56,11 @@ function App() {
     return () => { active = false; };
   }, [clientKey]);
 
-  const hasActiveJobs = jobs.some(j => !['completed', 'failed'].includes(j.status));
+  const hasPollingJobs = jobs.some(j => !['completed', 'failed', 'waiting_transcription'].includes(j.status));
   useEffect(() => {
-    if (!hasActiveJobs) return;
+    // Do not poll the Railway worker while every active job is waiting for Groq quota;
+    // repeated status requests would wake the worker and defeat sleep mode.
+    if (!hasPollingJobs) return;
     let active = true;
     const poll = async () => {
       try {
@@ -70,7 +72,7 @@ function App() {
     };
     const timer = setInterval(poll, 12000);
     return () => { active = false; clearInterval(timer); };
-  }, [hasActiveJobs, clientKey]);
+  }, [hasPollingJobs, clientKey]);
 
   async function submit(e) {
     e.preventDefault();
