@@ -6,7 +6,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 from urllib.parse import urlparse
@@ -214,8 +216,25 @@ def render_video(source: Path, clips, quality: str, folder: Path) -> tuple[Path,
          "-c", "copy", "-movflags", "+faststart", str(output)])
     return output, probe_duration(output)
 
+def keep_worker_awake(stop_event: threading.Event):
+    # Railway Serverless sleep is enabled; keep this process awake only while a
+    # background render is active. A lightweight self-request resets idle time.
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "twitch-highlights-worker-production.up.railway.app")
+    url = f"https://{domain}/internal/keepalive"
+    while not stop_event.wait(60):
+        try:
+            request = urllib.request.Request(url, headers={"x-worker-secret": WORKER_API_SECRET})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                response.read(64)
+        except Exception:
+            # A transient ping failure must not fail the video job.
+            pass
+
 def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
     job_id = str(job_id)
+    stop_heartbeat = threading.Event()
+    heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat,), daemon=True)
+    heartbeat.start()
     try:
         if not DATABASE_URL or not HF_TOKEN:
             raise RuntimeError("DATABASE_URL and HF_TOKEN must be configured")
@@ -261,6 +280,14 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
             set_job(job_id, "failed", error_message=str(exc)[:4000])
         except Exception:
             pass
+    finally:
+        stop_heartbeat.set()
+        heartbeat.join(timeout=2)
+
+@app.get("/internal/keepalive")
+def internal_keepalive(x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    return {"ok": True}
 
 @app.get("/health")
 def health():
