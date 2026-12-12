@@ -23,7 +23,7 @@ function getClientKey() {
 }
 
 function App() {
-  const [url, setUrl] = useState('');
+  const [url, setUrl] = useState('https://www.twitch.tv/videos/2956657872');
   const [target, setTarget] = useState(25);
   const [quality, setQuality] = useState('1080p');
   const [status, setStatus] = useState('idle');
