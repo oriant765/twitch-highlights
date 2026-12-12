@@ -140,49 +140,140 @@ def probe_duration(path: Path) -> int:
     return max(1, int(float(value)))
 
 def select_highlights(transcript, duration: int, target_seconds: int):
-    # Score overlapping 60-second windows. Speech density and expressive phrases
-    # are used as a transparent first-pass ranking signal.
-    window = min(60, max(20, duration // 20))
-    step = max(15, window // 2)
+    """Conversation-first selection with event context and pre-roll/post-roll."""
+    dialogue_markers = (
+        "ты ", "тебя ", "тебе ", "твой ", "я ", "мы ", "вы ", "он ", "она ",
+        "почему", "зачем", "как думаешь", "смотри", "слушай", "подожди",
+        "давай", "помнишь", "серьёзно", "серьезно", "правда", "что ты",
+        "what ", "why ", "how ", "you ", "i ", "we ", "do you", "did you",
+        "are you", "wait", "look", "listen", "bro", "guys", "really",
+        "i mean", "because", "tell me", "come on"
+    )
+    event_pattern = re.compile(
+        r"\b(умер|умерла|умираю|смерть|погиб|погибла|убил|убили|убит|"
+        r"сдох|килл|застрел|взорвал|взрыв|упал|падение|крипер|дракон|"
+        r"death|died|dying|dead|kill|killed|killing|fell|falling|"
+        r"explod\\w*|creeper|ender dragon|boss fight|clutch|"
+        r"last heart|one heart|final hit)\b",
+        re.IGNORECASE
+    )
+    segments = sorted(
+        [s for s in transcript if s.get("text") and float(s.get("end", 0)) > float(s.get("start", 0))],
+        key=lambda s: float(s["start"])
+    )
+    if not segments:
+        raise RuntimeError("В расшифровке нет фрагментов речи")
+
+    def metrics(start, end):
+        parts = [s for s in segments if float(s["end"]) > start and float(s["start"]) < end]
+        text = " ".join(str(s["text"]).lower() for s in parts)
+        words = sum(len(str(s["text"]).split()) for s in parts)
+        speech_density = words / max(1, end - start)
+        marker_hits = sum(text.count(marker) for marker in dialogue_markers)
+        questions = text.count("?") + sum(
+            1 for s in parts if re.search(r"\b(почему|зачем|когда|где|кто|что|как|why|what|when|where|who|how)\b",
+                                          str(s["text"]).lower())
+        )
+        # Frequent, separated transcript segments are a useful proxy for conversational turns.
+        turns = 0
+        previous_end = None
+        for segment in parts:
+            seg_start = float(segment["start"])
+            if previous_end is not None and 0.15 <= seg_start - previous_end <= 2.8:
+                turns += 1
+            previous_end = max(float(segment["end"]), previous_end or 0)
+        event_hits = len(list(event_pattern.finditer(text)))
+        score = (
+            speech_density * 2.0
+            + min(marker_hits, 12) * 1.7
+            + min(questions, 10) * 1.15
+            + min(turns, 18) * 0.55
+            + min(event_hits, 5) * 2.0
+        )
+        return score, speech_density, marker_hits, questions, turns, event_hits
+
+    # Longer windows preserve the beginning and end of an actual conversation.
+    window = min(90, max(45, duration // 18))
+    step = max(12, window // 4)
     candidates = []
     for start in range(0, max(1, duration - window + 1), step):
         end = min(duration, start + window)
-        parts = [s for s in transcript if s["end"] > start and s["start"] < end]
-        words = sum(len(s["text"].split()) for s in parts)
-        text = " ".join(s["text"].lower() for s in parts)
-        phrase_hits = sum(1 for phrase in HIGHLIGHT_WORDS if phrase in text)
-        punctuation = text.count("!") + text.count("?")
-        density = words / max(1, end - start)
-        score = (density * 1.8) + (phrase_hits * 2.4) + (punctuation * 0.12)
-        candidates.append({"start": start, "end": end, "score": round(score, 3),
-                           "reason": f"{phrase_hits} expressive phrases; {density:.1f} words/sec"})
-    if not candidates:
-        candidates = [{"start": 0, "end": duration, "score": 1.0, "reason": "fallback"}]
+        score, density, markers, questions, turns, events = metrics(start, end)
+        # Dialogue has a deliberately stronger baseline than raw action/speech spikes.
+        score += min(density, 2.0) * 1.8
+        candidates.append({
+            "start": float(start), "end": float(end), "score": round(score, 3),
+            "reason": f"dialogue-first: {markers} conversational cues, {questions} questions, {turns} turns, {events} event cues"
+        })
 
+    # Build dedicated action candidates with enough lead-in to show what caused the event.
+    # A death line is often spoken just after the on-screen death, so use generous pre-roll.
+    for segment in segments:
+        text = str(segment["text"]).lower()
+        if not event_pattern.search(text):
+            continue
+        anchor = float(segment["start"])
+        start = max(0.0, anchor - 36.0)
+        end = min(float(duration), max(anchor + 24.0, start + 55.0))
+        if end - start < 35:
+            start = max(0.0, end - 55.0)
+        score, density, markers, questions, turns, events = metrics(start, end)
+        score += 12.0 + min(events, 4) * 2.5
+        candidates.append({
+            "start": start, "end": end, "score": round(score, 3),
+            "reason": f"action with context: {events} event cues; 36s lead-in and outcome"
+        })
+
+    if not candidates:
+        candidates = [{"start": 0.0, "end": float(duration), "score": 1.0, "reason": "fallback"}]
+
+    # Prefer a mix: dialogue-rich sections rank naturally high; event clips get a boost,
+    # but neither category can consume the whole output because overlaps are excluded.
     selected = []
     used = 0
     for item in sorted(candidates, key=lambda x: x["score"], reverse=True):
-        if any(not (item["end"] <= old["start"] or item["start"] >= old["end"]) for old in selected):
+        if used >= target_seconds:
+            break
+        start, end = item["start"], item["end"]
+        if any(not (end <= old["start"] or start >= old["end"]) for old in selected):
             continue
         remaining = target_seconds - used
-        if remaining <= 0:
-            break
         chosen = dict(item)
-        chosen["end"] = min(chosen["end"], chosen["start"] + remaining)
-        if chosen["end"] <= chosen["start"]:
+        chosen["end"] = min(end, start + remaining)
+        if chosen["end"] - chosen["start"] < 18:
             continue
         selected.append(chosen)
         used += chosen["end"] - chosen["start"]
+
+    # Fill remaining duration with the best unused conversational windows, not arbitrary timeline gaps.
     if used < target_seconds:
-        for start in range(0, duration, window):
+        for item in sorted(candidates, key=lambda x: x["score"], reverse=True):
             remaining = target_seconds - used
             if remaining <= 0:
                 break
-            end = min(duration, start + min(window, remaining))
+            start, end = item["start"], item["end"]
+            if any(not (end <= old["start"] or start >= old["end"]) for old in selected):
+                continue
+            chosen = dict(item)
+            chosen["end"] = min(end, start + remaining)
+            if chosen["end"] - chosen["start"] < 8:
+                continue
+            selected.append(chosen)
+            used += chosen["end"] - chosen["start"]
+
+    if used < target_seconds:
+        # Only if transcript windows cannot fill the requested length, add chronological coverage.
+        for start in range(0, duration, 30):
+            remaining = target_seconds - used
+            if remaining <= 0:
+                break
+            end = min(duration, start + min(60, remaining))
             if end <= start or any(not (end <= old["start"] or start >= old["end"]) for old in selected):
                 continue
-            selected.append({"start": start, "end": end, "score": 0.1, "reason": "coverage fallback"})
+            selected.append({"start": float(start), "end": float(end), "score": 0.1,
+                             "reason": "coverage fallback"})
             used += end - start
+
     if not selected:
         raise RuntimeError("Could not select any highlight segments")
     return sorted(selected, key=lambda x: x["start"])
