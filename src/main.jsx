@@ -109,7 +109,7 @@ function App() {
           {sourceDuration && <div className="jobid">Исходный стрим: {sourceDuration}</div>}
           {outputDuration && <div className="jobid">Итоговое видео: {outputDuration}</div>}
           {job?.error && <div className="jobid">{job.error}</div>}
-          {job?.output_storage_uri && <div className="jobid">Файл сохранён в приватном Hugging Face Bucket.</div>}
+          {job?.output_storage_uri && <div className="jobid">Файл сохранён в приватном Hugging Face Bucket.</div>}{job?.download_url && <a className="download-link" href={job.download_url}>СКАЧАТЬ ГОТОВОЕ ВИДЕО ↗</a>}
         </div>}
       </form>
       <p className="disclaimer">Обрабатывай только видео, на использование которых у тебя есть права. Сейчас поддерживаются публично доступные Twitch VOD; приватные видео и доступ по cookies не обходятся.</p>
