@@ -117,7 +117,7 @@ function App() {
           <div className="option"><label>ДЛИТЕЛЬНОСТЬ ГОТОВОГО ВИДЕО</label><div className="range-line"><input type="range" min="20" max="30" value={target} onChange={e=>setTarget(+e.target.value)}/><strong>{target}%</strong></div><small>От исходного стрима</small></div>
           <div className="option"><label>КАЧЕСТВО</label><select value={quality} onChange={e=>setQuality(e.target.value)}><option>1080p</option><option>720p</option><option>480p</option></select><small>Выходной MP4</small></div>
         </div>
-        <button className="submit" disabled={status==='loading' || status==='processing' && !jobs.every(j=>['completed','failed'].includes(j.status))}>{status==='loading'?'СОЗДАЁМ ЗАДАЧУ…':'ПОДГОТОВИТЬ НАРЕЗКУ'} <span>↗</span></button>
+        <button className="submit" disabled={status==='loading'}>{status==='loading'?'СОЗДАЁМ ЗАДАЧУ…':'ПОДГОТОВИТЬ НАРЕЗКУ'} <span>↗</span></button>
         {message && <div className={'notice '+(status==='error'?'error':'processing')}><strong>{message}</strong></div>}
       </form>
       <p className="disclaimer">Закрытие сайта или браузера не останавливает задачу: её выполняет Railway worker. Продолжительность зависит от размера VOD и доступных ресурсов сервера. Обрабатывай только видео, на использование которых у тебя есть права. Поддерживаются публично доступные Twitch VOD.</p>
