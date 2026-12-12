@@ -104,11 +104,11 @@ function App() {
   const formatDate = value => value ? new Date(value).toLocaleString('ru-RU') : '';
 
   return <main className="shell">
-    <nav className="nav"><a className="brand" href="#"><span className="brand-mark">O</span> ORIANT <span className="muted">/ LABS</span></a><span className="nav-tag"><i/> TWITCH HIGHLIGHTS</span></nav>
+    <nav className="nav"><a className="brand" href="#"><span className="brand-mark">O</span> ORIANT <span className="muted">/ LABS</span></a><span className="nav-tag"><i/> TEST BRANCH · EDITOR V2</span></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты.<br/><em>Без ручного монтажа.</em></h1>
-      <p className="lead">Добавь ссылку на Twitch VOD — сервис найдёт выразительные моменты, выберет фрагменты и соберёт одно готовое видео. Обработка выполняется на сервере и не зависит от открытой вкладки.</p>
+      <p className="lead">Тестовый монтажёр v2: в первую очередь сохраняет живые диалоги, вопросы и реакции собеседников. Игровые события тоже остаются — с предысторией до момента и коротким продолжением после него, чтобы не обрезать саму смерть или развязку.</p>
       <div className="stats"><div><b>20–30%</b><small>ДЛИТЕЛЬНОСТЬ ИТОГА</small></div><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
     </section>
     <section className="panel">
