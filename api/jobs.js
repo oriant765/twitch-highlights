@@ -9,11 +9,10 @@ export default async function handler(req, res) {
   const headers = { 'x-worker-secret': secret, 'x-client-key': clientKey };
 
   if (req.method === 'POST') {
-    const { vod_url, target_percent, quality } = req.body || {};
+    const { vod_url, quality } = req.body || {};
+    const target = 30; // Fixed automatic output target: 30% of the source VOD.
     const twitchUrl = /^https?:\/\/(www\.)?twitch\.tv\/(videos\/\d+|[a-zA-Z0-9_]+\/video\/\d+)/;
     if (typeof vod_url !== 'string' || !twitchUrl.test(vod_url)) return res.status(400).json({ error: 'Некорректная ссылка на Twitch VOD' });
-    const target = Number(target_percent);
-    if (!Number.isInteger(target) || target < 25 || target > 100) return res.status(400).json({ error: 'target_percent должен быть от 25 до 100' });
     if (!['1080p','720p','480p'].includes(quality)) return res.status(400).json({ error: 'Неподдерживаемое качество' });
     try {
       const upstream = await fetch(new URL('/jobs', worker), {
