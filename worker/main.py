@@ -701,10 +701,8 @@ def make_download_url(job_id: str) -> str:
     return f"https://{domain}/download/{job_id}?expires={expires}&sig={signature}"
 
 @app.get("/jobs")
-def list_jobs(x_worker_secret: str = Header(default=""),
-              x_client_key: str = Header(default="")):
+def list_jobs(x_worker_secret: str = Header(default="")):
     require_secret(x_worker_secret)
-    owner_hash = client_hash(x_client_key)
     try:
         with db() as conn:
             rows = conn.execute(
@@ -713,10 +711,7 @@ def list_jobs(x_worker_secret: str = Header(default=""),
                           output_storage_uri, error_message, created_at, updated_at,
                           streamer_name, source_deleted_at, output_deleted_at, stream_title
                    FROM twitch_highlights.jobs
-                   WHERE client_key_hash = %s
-                      OR id = '0ba6a4a6-a649-485e-93df-777bf3811f85'
-                   ORDER BY created_at DESC LIMIT 100""",
-                (owner_hash,)
+                   ORDER BY created_at DESC LIMIT 100"""
             ).fetchall()
             refreshed_rows = []
             for row in rows:
@@ -753,10 +748,8 @@ def list_jobs(x_worker_secret: str = Header(default=""),
         raise HTTPException(status_code=503, detail=f"Could not list jobs: {str(exc)[:300]}")
 
 @app.get("/jobs/{job_id}")
-def get_job(job_id: str, x_worker_secret: str = Header(default=""),
-            x_client_key: str = Header(default="")):
+def get_job(job_id: str, x_worker_secret: str = Header(default="")):
     require_secret(x_worker_secret)
-    owner_hash = client_hash(x_client_key)
     try:
         with db() as conn:
             job = conn.execute(
@@ -764,8 +757,8 @@ def get_job(job_id: str, x_worker_secret: str = Header(default=""),
                           source_duration_seconds, output_duration_seconds,
                           output_storage_uri, error_message, created_at, updated_at,
                           streamer_name, source_deleted_at, output_deleted_at
-                   FROM twitch_highlights.jobs WHERE id = %s AND client_key_hash = %s""",
-                (job_id, owner_hash)
+                   FROM twitch_highlights.jobs WHERE id = %s""",
+                (job_id,)
             ).fetchone()
             if not job:
                 raise HTTPException(status_code=404, detail="Job not found")
