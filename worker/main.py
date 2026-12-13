@@ -221,11 +221,11 @@ def select_highlights(transcript, duration: int, target_seconds: int, vision_eve
     # Sudden spoken reactions/exclamations get a short, focused clip:
     # five seconds of lead-in plus enough aftermath to understand the reaction.
     reaction_pattern = re.compile(
-        r"^(?:вау|ого|ах|ахх|ой|ой\s+нет|боже|жесть|капец|офигеть|"
+        r"^(?:вау|ого|ах+|ой|ай|эй|боже|жесть|капец|офигеть|"
         r"ничего\s+себе|да\s+ладно|неет|нет|что|чего|ура|есть|"
-        r"wow|whoa|oh|oh\s+no|what|no|yes|omg|holy|damn|insane|"
-        r"lets\s+go|let's\s+go|no\s+way|"
-        r"[!?.,\s]+)$",
+        r"бля+|блядь|блять|бл\*+|а{2,}|"
+        r"wow|whoa|oh+|ah+|what|no|yes|omg|holy|damn|insane|"
+        r"lets\s+go|let's\s+go|no\s+way)(?:\b|[!?,.])",
         re.IGNORECASE
     )
     for segment in segments:
