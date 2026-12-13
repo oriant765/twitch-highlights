@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
 from groq_pipeline import prepare_groq_chunks, transcribe_pending_chunks
+from vision_pipeline import analyze_video
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("twitch-highlights-worker")
@@ -42,7 +43,7 @@ HIGHLIGHT_WORDS = {
 
 class JobRequest(BaseModel):
     vod_url: HttpUrl
-    target_percent: int = Field(default=25, ge=20, le=30)
+    target_percent: int = Field(default=25, ge=25, le=100)
     quality: str = "1080p"
 
 def db():
@@ -139,8 +140,8 @@ def probe_duration(path: Path) -> int:
     ])
     return max(1, int(float(value)))
 
-def select_highlights(transcript, duration: int, target_seconds: int):
-    """Conversation-first selection with event context and pre-roll/post-roll."""
+def select_highlights(transcript, duration: int, target_seconds: int, vision_events=None):
+    """Select dialogue-led highlights enriched with visual event detection."""
     dialogue_markers = (
         "ты ", "тебя ", "тебе ", "твой ", "я ", "мы ", "вы ", "он ", "она ",
         "почему", "зачем", "как думаешь", "смотри", "слушай", "подожди",
@@ -161,8 +162,7 @@ def select_highlights(transcript, duration: int, target_seconds: int):
         [s for s in transcript if s.get("text") and float(s.get("end", 0)) > float(s.get("start", 0))],
         key=lambda s: float(s["start"])
     )
-    if not segments:
-        raise RuntimeError("В расшифровке нет фрагментов речи")
+    vision_events = vision_events or []
 
     def metrics(start, end):
         parts = [s for s in segments if float(s["end"]) > start and float(s["start"]) < end]
@@ -171,10 +171,11 @@ def select_highlights(transcript, duration: int, target_seconds: int):
         speech_density = words / max(1, end - start)
         marker_hits = sum(text.count(marker) for marker in dialogue_markers)
         questions = text.count("?") + sum(
-            1 for s in parts if re.search(r"\b(почему|зачем|когда|где|кто|что|как|why|what|when|where|who|how)\b",
-                                          str(s["text"]).lower())
+            1 for s in parts if re.search(
+                r"\b(почему|зачем|когда|где|кто|что|как|why|what|when|where|who|how)\b",
+                str(s["text"]).lower()
+            )
         )
-        # Frequent, separated transcript segments are a useful proxy for conversational turns.
         turns = 0
         previous_end = None
         for segment in parts:
@@ -183,52 +184,84 @@ def select_highlights(transcript, duration: int, target_seconds: int):
                 turns += 1
             previous_end = max(float(segment["end"]), previous_end or 0)
         event_hits = len(list(event_pattern.finditer(text)))
+        visual_hits = [
+            event for event in vision_events
+            if start <= float(event.get("timestamp", -1)) <= end
+        ]
+        visual_score = sum(
+            max(0, min(10, int(event.get("interest", 0))))
+            * max(0.0, min(1.0, float(event.get("confidence", 0))))
+            for event in visual_hits
+        )
         score = (
             speech_density * 2.0
             + min(marker_hits, 12) * 1.7
             + min(questions, 10) * 1.15
             + min(turns, 18) * 0.55
             + min(event_hits, 5) * 2.0
+            + min(visual_score, 30) * 0.8
         )
-        return score, speech_density, marker_hits, questions, turns, event_hits
+        return score, speech_density, marker_hits, questions, turns, event_hits, visual_hits
 
-    # Longer windows preserve the beginning and end of an actual conversation.
     window = min(90, max(45, duration // 18))
     step = max(12, window // 4)
     candidates = []
     for start in range(0, max(1, duration - window + 1), step):
         end = min(duration, start + window)
-        score, density, markers, questions, turns, events = metrics(start, end)
-        # Dialogue has a deliberately stronger baseline than raw action/speech spikes.
+        score, density, markers, questions, turns, events, visual = metrics(start, end)
         score += min(density, 2.0) * 1.8
         candidates.append({
             "start": float(start), "end": float(end), "score": round(score, 3),
-            "reason": f"dialogue-first: {markers} conversational cues, {questions} questions, {turns} turns, {events} event cues"
+            "reason": (
+                f"dialogue-led: {markers} conversational cues, {questions} questions, "
+                f"{turns} turns; {len(visual)} visual events"
+            )
         })
 
-    # Build dedicated action candidates with enough lead-in to show what caused the event.
-    # A death line is often spoken just after the on-screen death, so use generous pre-roll.
+    # Transcript-detected events get a pre-roll and post-roll so the cause and payoff
+    # are included, rather than starting on the reaction after the event.
     for segment in segments:
         text = str(segment["text"]).lower()
         if not event_pattern.search(text):
             continue
         anchor = float(segment["start"])
-        start = max(0.0, anchor - 36.0)
-        end = min(float(duration), max(anchor + 24.0, start + 55.0))
-        if end - start < 35:
-            start = max(0.0, end - 55.0)
-        score, density, markers, questions, turns, events = metrics(start, end)
+        start = max(0.0, anchor - 38.0)
+        end = min(float(duration), max(anchor + 30.0, start + 65.0))
+        score, density, markers, questions, turns, events, visual = metrics(start, end)
         score += 12.0 + min(events, 4) * 2.5
         candidates.append({
             "start": start, "end": end, "score": round(score, 3),
-            "reason": f"action with context: {events} event cues; 36s lead-in and outcome"
+            "reason": f"spoken event with setup and aftermath; {len(visual)} visual cues"
+        })
+
+    # Vision-only moments are also candidates: deaths, combat, victory, falls,
+    # danger and other visible events can be found even if nobody says the keyword.
+    for event in vision_events:
+        confidence = max(0.0, min(1.0, float(event.get("confidence", 0))))
+        interest = max(0, min(10, int(event.get("interest", 0))))
+        if not event.get("event_detected") and (interest < 7 or confidence < 0.45):
+            continue
+        anchor = max(0.0, min(float(duration), float(event.get("timestamp", 0))))
+        start = max(0.0, anchor - 38.0)
+        end = min(float(duration), anchor + 32.0)
+        if end - start < 35:
+            start = max(0.0, end - 65.0)
+        score, density, markers, questions, turns, events, visual = metrics(start, end)
+        score += 14.0 + interest * 1.8 + confidence * 8.0
+        description = str(event.get("description", "visual event"))[:110]
+        category = str(event.get("category", "gameplay"))[:40]
+        candidates.append({
+            "start": start, "end": end, "score": round(score, 3),
+            "reason": f"visual {category}: {description}; context before and after event"
         })
 
     if not candidates:
-        candidates = [{"start": 0.0, "end": float(duration), "score": 1.0, "reason": "fallback"}]
+        candidates = [{
+            "start": 0.0, "end": float(duration), "score": 1.0,
+            "reason": "coverage fallback"
+        }]
 
-    # Prefer a mix: dialogue-rich sections rank naturally high; event clips get a boost,
-    # but neither category can consume the whole output because overlaps are excluded.
+    target_seconds = min(int(duration), max(1, int(target_seconds)))
     selected = []
     used = 0
     for item in sorted(candidates, key=lambda x: x["score"], reverse=True):
@@ -240,12 +273,13 @@ def select_highlights(transcript, duration: int, target_seconds: int):
         remaining = target_seconds - used
         chosen = dict(item)
         chosen["end"] = min(end, start + remaining)
-        if chosen["end"] - chosen["start"] < 18:
+        if chosen["end"] - chosen["start"] < 12:
             continue
         selected.append(chosen)
         used += chosen["end"] - chosen["start"]
 
-    # Fill remaining duration with the best unused conversational windows, not arbitrary timeline gaps.
+    # If strong candidates do not reach the requested duration, take the best
+    # remaining transcript windows before falling back to uncovered timeline gaps.
     if used < target_seconds:
         for item in sorted(candidates, key=lambda x: x["score"], reverse=True):
             remaining = target_seconds - used
@@ -262,23 +296,29 @@ def select_highlights(transcript, duration: int, target_seconds: int):
             used += chosen["end"] - chosen["start"]
 
     if used < target_seconds:
-        # Only if transcript windows cannot fill the requested length, add chronological coverage.
-        for start in range(0, duration, 30):
-            remaining = target_seconds - used
-            if remaining <= 0:
-                break
-            end = min(duration, start + min(60, remaining))
-            if end <= start or any(not (end <= old["start"] or start >= old["end"]) for old in selected):
-                continue
-            selected.append({"start": float(start), "end": float(end), "score": 0.1,
-                             "reason": "coverage fallback"})
-            used += end - start
+        cursor = 0.0
+        for old in sorted(selected, key=lambda x: x["start"]):
+            if old["start"] > cursor and used < target_seconds:
+                take = min(old["start"] - cursor, target_seconds - used)
+                if take > 0:
+                    selected.append({
+                        "start": cursor, "end": cursor + take, "score": 0.1,
+                        "reason": "timeline coverage fallback"
+                    })
+                    used += take
+            cursor = max(cursor, old["end"])
+        if cursor < duration and used < target_seconds:
+            take = min(float(duration) - cursor, target_seconds - used)
+            if take > 0:
+                selected.append({
+                    "start": cursor, "end": cursor + take, "score": 0.1,
+                    "reason": "timeline coverage fallback"
+                })
+                used += take
 
     if not selected:
         raise RuntimeError("Could not select any highlight segments")
     return sorted(selected, key=lambda x: x["start"])
-
-
 def render_video(source: Path, clips, quality: str, folder: Path) -> tuple[Path, int]:
     height = QUALITY_HEIGHTS[quality]
     parts = []
@@ -330,8 +370,16 @@ def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: 
     upload_to_hf(transcript_path, transcript_uri)
     store_asset(job_id, "transcript", transcript_uri, "application/json", transcript_path.stat().st_size)
 
-    target_seconds = max(1, target_seconds)
-    clips = select_highlights(transcript, source_duration, target_seconds)
+    set_job(job_id, "analyzing")
+    vision_analysis = analyze_video(source, source_duration, transcript, folder)
+    vision_path = folder / "vision_analysis.json"
+    vision_path.write_text(json.dumps(vision_analysis, ensure_ascii=False, indent=2), encoding="utf-8")
+    vision_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/vision_analysis.json"
+    upload_to_hf(vision_path, vision_uri)
+    store_asset(job_id, "vision_analysis", vision_uri, "application/json", vision_path.stat().st_size)
+
+    target_seconds = min(source_duration, max(1, target_seconds))
+    clips = select_highlights(transcript, source_duration, target_seconds, vision_analysis.get("events", []))
     with db() as conn:
         conn.execute("DELETE FROM twitch_highlights.clips WHERE job_id = %s", (job_id,))
         for position, clip in enumerate(clips, 1):
@@ -470,7 +518,7 @@ def health():
     return {
         "ok": True,
         "service": "twitch-highlights-worker",
-        "pipeline": "groq-whisper-ffmpeg-hf",
+        "pipeline": "groq-whisper-qwen-vision-ffmpeg-hf",
         "database_configured": bool(DATABASE_URL),
         "hf_configured": bool(HF_TOKEN),
         "groq_configured": bool(os.getenv("GROQ_API_KEY")),
