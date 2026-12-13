@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
 from groq_pipeline import prepare_groq_chunks, transcribe_pending_chunks
+from gemini_video_pipeline import analyze_video
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("twitch-highlights-worker")
@@ -42,7 +43,7 @@ HIGHLIGHT_WORDS = {
 
 class JobRequest(BaseModel):
     vod_url: HttpUrl
-    target_percent: int = Field(default=25, ge=20, le=30)
+    target_percent: int = Field(default=30, ge=30, le=30)
     quality: str = "1080p"
 
 def db():
@@ -139,55 +140,216 @@ def probe_duration(path: Path) -> int:
     ])
     return max(1, int(float(value)))
 
-def select_highlights(transcript, duration: int, target_seconds: int):
-    # Score overlapping 60-second windows. Speech density and expressive phrases
-    # are used as a transparent first-pass ranking signal.
-    window = min(60, max(20, duration // 20))
-    step = max(15, window // 2)
+def select_highlights(transcript, duration: int, target_seconds: int, vision_events=None):
+    """Select dialogue-led highlights enriched with visual event detection."""
+    dialogue_markers = (
+        "ты ", "тебя ", "тебе ", "твой ", "я ", "мы ", "вы ", "он ", "она ",
+        "почему", "зачем", "как думаешь", "смотри", "слушай", "подожди",
+        "давай", "помнишь", "серьёзно", "серьезно", "правда", "что ты",
+        "what ", "why ", "how ", "you ", "i ", "we ", "do you", "did you",
+        "are you", "wait", "look", "listen", "bro", "guys", "really",
+        "i mean", "because", "tell me", "come on"
+    )
+    event_pattern = re.compile(
+        r"\b(умер|умерла|умираю|смерть|погиб|погибла|убил|убили|убит|"
+        r"сдох|килл|застрел|взорвал|взрыв|упал|падение|крипер|дракон|"
+        r"death|died|dying|dead|kill|killed|killing|fell|falling|"
+        r"explod\w*|creeper|ender dragon|boss fight|clutch|"
+        r"last heart|one heart|final hit)\b",
+        re.IGNORECASE
+    )
+    segments = sorted(
+        [s for s in transcript if s.get("text") and float(s.get("end", 0)) > float(s.get("start", 0))],
+        key=lambda s: float(s["start"])
+    )
+    vision_events = vision_events or []
+
+    def metrics(start, end):
+        parts = [s for s in segments if float(s["end"]) > start and float(s["start"]) < end]
+        text = " ".join(str(s["text"]).lower() for s in parts)
+        words = sum(len(str(s["text"]).split()) for s in parts)
+        speech_density = words / max(1, end - start)
+        marker_hits = sum(text.count(marker) for marker in dialogue_markers)
+        questions = text.count("?") + sum(
+            1 for s in parts if re.search(
+                r"\b(почему|зачем|когда|где|кто|что|как|why|what|when|where|who|how)\b",
+                str(s["text"]).lower()
+            )
+        )
+        turns = 0
+        previous_end = None
+        for segment in parts:
+            seg_start = float(segment["start"])
+            if previous_end is not None and 0.15 <= seg_start - previous_end <= 2.8:
+                turns += 1
+            previous_end = max(float(segment["end"]), previous_end or 0)
+        event_hits = len(list(event_pattern.finditer(text)))
+        visual_hits = [
+            event for event in vision_events
+            if start <= float(event.get("timestamp", -1)) <= end
+        ]
+        visual_score = sum(
+            max(0, min(10, int(event.get("interest", 0))))
+            * max(0.0, min(1.0, float(event.get("confidence", 0))))
+            for event in visual_hits
+        )
+        score = (
+            speech_density * 2.0
+            + min(marker_hits, 12) * 1.7
+            + min(questions, 10) * 1.15
+            + min(turns, 18) * 0.55
+            + min(event_hits, 5) * 2.0
+            + min(visual_score, 30) * 0.8
+        )
+        return score, speech_density, marker_hits, questions, turns, event_hits, visual_hits
+
+    window = min(90, max(45, duration // 18))
+    step = max(12, window // 4)
     candidates = []
     for start in range(0, max(1, duration - window + 1), step):
         end = min(duration, start + window)
-        parts = [s for s in transcript if s["end"] > start and s["start"] < end]
-        words = sum(len(s["text"].split()) for s in parts)
-        text = " ".join(s["text"].lower() for s in parts)
-        phrase_hits = sum(1 for phrase in HIGHLIGHT_WORDS if phrase in text)
-        punctuation = text.count("!") + text.count("?")
-        density = words / max(1, end - start)
-        score = (density * 1.8) + (phrase_hits * 2.4) + (punctuation * 0.12)
-        candidates.append({"start": start, "end": end, "score": round(score, 3),
-                           "reason": f"{phrase_hits} expressive phrases; {density:.1f} words/sec"})
-    if not candidates:
-        candidates = [{"start": 0, "end": duration, "score": 1.0, "reason": "fallback"}]
+        score, density, markers, questions, turns, events, visual = metrics(start, end)
+        score += min(density, 2.0) * 1.8
+        candidates.append({
+            "start": float(start), "end": float(end), "score": round(score, 3),
+            "reason": (
+                f"dialogue-led: {markers} conversational cues, {questions} questions, "
+                f"{turns} turns; {len(visual)} visual events"
+            )
+        })
 
+    # Sudden spoken reactions/exclamations get a short, focused clip:
+    # five seconds of lead-in plus enough aftermath to understand the reaction.
+    reaction_pattern = re.compile(
+        r"^(?:вау|ого|ах+|ой|ай|эй|боже|жесть|капец|офигеть|"
+        r"ничего\s+себе|да\s+ладно|неет|нет|что|чего|ура|есть|"
+        r"бля+|блядь|блять|бл\*+|а{2,}|"
+        r"wow|whoa|oh+|ah+|what|no|yes|omg|holy|damn|insane|"
+        r"lets\s+go|let's\s+go|no\s+way)(?:\b|[!?,.])",
+        re.IGNORECASE
+    )
+    for segment in segments:
+        text = re.sub(r"^[\W_]+|[\W_]+$", "", str(segment["text"]).lower()).strip()
+        if not event_pattern.search(text) and not reaction_pattern.search(text):
+            continue
+        anchor = float(segment["start"])
+        is_reaction = bool(reaction_pattern.search(text))
+        pre_roll = 5.0 if is_reaction else 38.0
+        post_roll = 14.0 if is_reaction else 30.0
+        start = max(0.0, anchor - pre_roll)
+        end = min(float(duration), max(anchor + post_roll, start + (19.0 if is_reaction else 65.0)))
+        score, density, markers, questions, turns, events, visual = metrics(start, end)
+        score += (24.0 if is_reaction else 12.0) + min(events, 4) * 2.5
+        candidates.append({
+            "start": start, "end": end, "score": round(score, 3),
+            "reason": (
+                f"short spoken reaction with 5s lead-in and aftermath; {len(visual)} visual cues"
+                if is_reaction else
+                f"spoken event with setup and aftermath; {len(visual)} visual cues"
+            )
+        })
+
+    # Vision-only moments are also candidates: deaths, combat, victory, falls,
+    # danger and other visible events can be found even if nobody says the keyword.
+    for event in vision_events:
+        confidence = max(0.0, min(1.0, float(event.get("confidence", 0))))
+        interest = max(0, min(10, int(event.get("interest", 0))))
+        if not event.get("event_detected") and (interest < 7 or confidence < 0.45):
+            continue
+        anchor = max(0.0, min(float(duration), float(event.get("timestamp", 0))))
+        core_start = max(0.0, min(float(duration), float(event.get("core_start", anchor))))
+        core_end = max(core_start + 1.0, min(float(duration), float(event.get("core_end", anchor + 8.0))))
+        # Keep each detected event as its own clip. Context is added around the
+        # actual event, then neighboring event clips are separated at their midpoint.
+        start = max(0.0, core_start - 5.0)
+        end = min(float(duration), core_end + 12.0)
+        score, density, markers, questions, turns, events, visual = metrics(start, end)
+        score += 30.0 + interest * 2.0 + confidence * 10.0
+        description = str(event.get("description", "visual event"))[:110]
+        category = str(event.get("category", "gameplay"))[:40]
+        candidates.append({
+            "start": start, "end": end, "core_start": core_start, "core_end": core_end,
+            "is_vision_event": True, "score": round(score, 3),
+            "reason": f"separate visual {category}: {description}; 5s lead-in and 12s aftermath where available"
+        })
+
+    # Never merge separate visual events just because they are close together.
+    # If their context windows touch, divide the gap at its midpoint so each event
+    # remains a separately rendered clip with its own lead-in and payoff.
+    vision_candidates = sorted(
+        [item for item in candidates if item.get("is_vision_event")],
+        key=lambda item: item["core_start"]
+    )
+    for previous, following in zip(vision_candidates, vision_candidates[1:]):
+        if previous["core_end"] <= following["core_start"]:
+            boundary = (previous["core_end"] + following["core_start"]) / 2.0
+            previous["end"] = min(previous["end"], boundary)
+            following["start"] = max(following["start"], boundary)
+
+    if not candidates:
+        candidates = [{
+            "start": 0.0, "end": float(duration), "score": 1.0,
+            "reason": "coverage fallback"
+        }]
+
+    target_seconds = min(int(duration), max(1, int(target_seconds)))
     selected = []
     used = 0
     for item in sorted(candidates, key=lambda x: x["score"], reverse=True):
-        if any(not (item["end"] <= old["start"] or item["start"] >= old["end"]) for old in selected):
+        if used >= target_seconds:
+            break
+        start, end = item["start"], item["end"]
+        if any(not (end <= old["start"] or start >= old["end"]) for old in selected):
             continue
         remaining = target_seconds - used
-        if remaining <= 0:
-            break
         chosen = dict(item)
-        chosen["end"] = min(chosen["end"], chosen["start"] + remaining)
-        if chosen["end"] <= chosen["start"]:
+        chosen["end"] = min(end, start + remaining)
+        if chosen["end"] - chosen["start"] < 12:
             continue
         selected.append(chosen)
         used += chosen["end"] - chosen["start"]
+
+    # If strong candidates do not reach the requested duration, take the best
+    # remaining transcript windows before falling back to uncovered timeline gaps.
     if used < target_seconds:
-        for start in range(0, duration, window):
+        for item in sorted(candidates, key=lambda x: x["score"], reverse=True):
             remaining = target_seconds - used
             if remaining <= 0:
                 break
-            end = min(duration, start + min(window, remaining))
-            if end <= start or any(not (end <= old["start"] or start >= old["end"]) for old in selected):
+            start, end = item["start"], item["end"]
+            if any(not (end <= old["start"] or start >= old["end"]) for old in selected):
                 continue
-            selected.append({"start": start, "end": end, "score": 0.1, "reason": "coverage fallback"})
-            used += end - start
+            chosen = dict(item)
+            chosen["end"] = min(end, start + remaining)
+            if chosen["end"] - chosen["start"] < 8:
+                continue
+            selected.append(chosen)
+            used += chosen["end"] - chosen["start"]
+
+    if used < target_seconds:
+        cursor = 0.0
+        for old in sorted(selected, key=lambda x: x["start"]):
+            if old["start"] > cursor and used < target_seconds:
+                take = min(old["start"] - cursor, target_seconds - used)
+                if take > 0:
+                    selected.append({
+                        "start": cursor, "end": cursor + take, "score": 0.1,
+                        "reason": "timeline coverage fallback"
+                    })
+                    used += take
+            cursor = max(cursor, old["end"])
+        if cursor < duration and used < target_seconds:
+            take = min(float(duration) - cursor, target_seconds - used)
+            if take > 0:
+                selected.append({
+                    "start": cursor, "end": cursor + take, "score": 0.1,
+                    "reason": "timeline coverage fallback"
+                })
+                used += take
+
     if not selected:
         raise RuntimeError("Could not select any highlight segments")
     return sorted(selected, key=lambda x: x["start"])
-
-
 def render_video(source: Path, clips, quality: str, folder: Path) -> tuple[Path, int]:
     height = QUALITY_HEIGHTS[quality]
     parts = []
@@ -227,6 +389,55 @@ def keep_worker_awake(stop_event: threading.Event):
         if stop_event.is_set():
             break
 
+def calculate_auto_target_percent(duration: int, transcript, vision_events) -> int:
+    """
+    Conservative content-based duration estimate.
+    Every distinct high-confidence, high-interest visual event contributes,
+    even when moments occur seconds apart. Only near-identical detections are merged.
+    """
+    hours = max(0.25, float(duration) / 3600.0)
+
+    # Count every genuinely separate high-quality event, regardless of spacing.
+    # Only collapse near-identical detections (<=2s), which are likely model duplicates.
+    strong_events = []
+    for event in (vision_events or []):
+        try:
+            interest = max(0, min(10, int(event.get("interest", 0))))
+            confidence = max(0.0, min(1.0, float(event.get("confidence", 0))))
+            timestamp = float(event.get("timestamp", -1))
+            if interest >= 8 and confidence >= 0.75 and timestamp >= 0:
+                strong_events.append((timestamp, interest, confidence))
+        except (TypeError, ValueError):
+            continue
+
+    strong_events.sort(key=lambda item: item[0])
+    distinct_events = []
+    for event in strong_events:
+        if not distinct_events or event[0] - distinct_events[-1][0] > 2.0:
+            distinct_events.append(event)
+        elif event[1] * event[2] > distinct_events[-1][1] * distinct_events[-1][2]:
+            distinct_events[-1] = event
+
+    event_rate = len(distinct_events) / hours
+    avg_quality = (
+        sum((interest / 10.0) * confidence for _, interest, confidence in distinct_events)
+        / len(distinct_events)
+        if distinct_events else 0.0
+    )
+
+    # Ordinary speech volume alone is not a highlight. It adds only a small
+    # amount when there is already strong visual evidence.
+    words = sum(len(str(segment.get("text", "")).split()) for segment in transcript or [])
+    words_per_minute = words / max(1.0, float(duration) / 60.0)
+    dialogue_boost = min(5.0, max(0.0, (words_per_minute - 35.0) * 0.08))
+    event_boost = min(50.0, event_rate * 3.2) * avg_quality
+
+    # 30% is the guaranteed floor. 90% is reserved for unusually event-dense,
+    # consistently strong streams; a noisy Gemini response cannot saturate it.
+    target = int(round(30.0 + event_boost + (dialogue_boost if distinct_events else 0.0)))
+    return max(30, min(90, target))
+
+
 def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: int,
                quality: str, folder: Path, transcript):
     transcript_path = folder / "transcript.json"
@@ -239,8 +450,26 @@ def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: 
     upload_to_hf(transcript_path, transcript_uri)
     store_asset(job_id, "transcript", transcript_uri, "application/json", transcript_path.stat().st_size)
 
-    target_seconds = max(1, target_seconds)
-    clips = select_highlights(transcript, source_duration, target_seconds)
+    set_job(job_id, "analyzing")
+    vision_analysis = analyze_video(source, source_duration, transcript, folder)
+    vision_path = folder / "vision_analysis.json"
+    vision_path.write_text(json.dumps(vision_analysis, ensure_ascii=False, indent=2), encoding="utf-8")
+    vision_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/vision_analysis.json"
+    upload_to_hf(vision_path, vision_uri)
+    store_asset(job_id, "vision_analysis", vision_uri, "application/json", vision_path.stat().st_size)
+
+    target_percent = calculate_auto_target_percent(source_duration, transcript, vision_analysis.get("events", []))
+    target_seconds = max(1, int(source_duration * target_percent / 100))
+    with db() as conn:
+        conn.execute(
+            "UPDATE twitch_highlights.jobs SET target_percent = %s, updated_at = now() WHERE id = %s",
+            (target_percent, job_id)
+        )
+    logger.info(
+        "Automatically selected montage length: %s%% (%ss of %ss)",
+        target_percent, target_seconds, source_duration
+    )
+    clips = select_highlights(transcript, source_duration, target_seconds, vision_analysis.get("events", []))
     with db() as conn:
         conn.execute("DELETE FROM twitch_highlights.clips WHERE job_id = %s", (job_id,))
         for position, clip in enumerate(clips, 1):
@@ -271,6 +500,8 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
             raise RuntimeError("DATABASE_URL and HF_TOKEN must be configured")
         if not os.getenv("GROQ_API_KEY"):
             raise RuntimeError("GROQ_API_KEY не настроен в Railway")
+        if not os.getenv("GEMINI_API_KEY"):
+            raise RuntimeError("GEMINI_API_KEY не настроен в Railway")
         if quality not in QUALITY_HEIGHTS:
             raise RuntimeError("Unsupported output quality")
         with tempfile.TemporaryDirectory(prefix=f"th-{job_id[:8]}-") as temp:
@@ -379,10 +610,11 @@ def health():
     return {
         "ok": True,
         "service": "twitch-highlights-worker",
-        "pipeline": "groq-whisper-ffmpeg-hf",
+        "pipeline": "groq-whisper-gemini-native-video-ffmpeg-hf",
         "database_configured": bool(DATABASE_URL),
         "hf_configured": bool(HF_TOKEN),
         "groq_configured": bool(os.getenv("GROQ_API_KEY")),
+        "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
     }
 
 @app.post("/jobs", status_code=202)
