@@ -129,6 +129,17 @@ def get_streamer_name(url: str):
         logger.warning("Could not resolve Twitch streamer name: %s", exc)
         return None
 
+def get_vod_title(url: str):
+    """Resolve the actual Twitch VOD title, not the channel name."""
+    try:
+        raw = run(["yt-dlp", "--no-playlist", "--no-warnings", "--dump-single-json", "--skip-download", url])
+        info = json.loads(raw)
+        title = info.get("title")
+        return str(title).strip() if title else None
+    except Exception as exc:
+        logger.warning("Could not resolve Twitch VOD title: %s", exc)
+        return None
+
 
 def download_vod(url: str, folder: Path) -> Path:
     output = folder / "source.%(ext)s"
@@ -523,9 +534,13 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
             set_job(job_id, "downloading", error_message=None)
             source = download_vod(vod_url, folder)
             streamer_name = get_streamer_name(vod_url)
-            if streamer_name:
+            stream_title = get_vod_title(vod_url)
+            if streamer_name or stream_title:
                 with db() as conn:
-                    conn.execute("UPDATE twitch_highlights.jobs SET streamer_name = %s WHERE id = %s", (streamer_name, job_id))
+                    conn.execute(
+                        "UPDATE twitch_highlights.jobs SET streamer_name = COALESCE(%s, streamer_name), stream_title = COALESCE(%s, stream_title) WHERE id = %s",
+                        (streamer_name, stream_title, job_id)
+                    )
             source_duration = probe_duration(source)
             target_seconds = max(1, int(source_duration * target_percent / 100))
             source_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/source{source.suffix.lower()}"
@@ -598,6 +613,7 @@ def ensure_schema():
     with db() as conn:
         conn.execute("""ALTER TABLE twitch_highlights.jobs
             ADD COLUMN IF NOT EXISTS streamer_name text,
+            ADD COLUMN IF NOT EXISTS stream_title text,
             ADD COLUMN IF NOT EXISTS completed_at timestamptz,
             ADD COLUMN IF NOT EXISTS source_deleted_at timestamptz,
             ADD COLUMN IF NOT EXISTS output_deleted_at timestamptz""")
@@ -695,7 +711,7 @@ def list_jobs(x_worker_secret: str = Header(default=""),
                 """SELECT id, vod_url, status, target_percent, quality,
                           source_duration_seconds, output_duration_seconds,
                           output_storage_uri, error_message, created_at, updated_at,
-                          streamer_name, source_deleted_at, output_deleted_at
+                          streamer_name, source_deleted_at, output_deleted_at, stream_title
                    FROM twitch_highlights.jobs
                    WHERE client_key_hash = %s
                    ORDER BY created_at DESC LIMIT 100""",
@@ -703,6 +719,14 @@ def list_jobs(x_worker_secret: str = Header(default=""),
             ).fetchall()
             refreshed_rows = []
             for row in rows:
+                if not row[14]:
+                    stream_title = get_vod_title(row[1])
+                    if stream_title:
+                        conn.execute(
+                            "UPDATE twitch_highlights.jobs SET stream_title = %s WHERE id = %s",
+                            (stream_title, row[0])
+                        )
+                        row = row[:14] + (stream_title,)
                 if not row[11]:
                     streamer_name = get_streamer_name(row[1])
                     if streamer_name:
@@ -720,7 +744,7 @@ def list_jobs(x_worker_secret: str = Header(default=""),
             "output_storage_uri": row[7], "error": row[8],
             "download_url": make_download_url(str(row[0])) if row[2] == "completed" and row[7] else None,
             "created_at": row[9].isoformat(), "updated_at": row[10].isoformat(),
-            "streamer_name": row[11],
+            "streamer_name": row[11], "stream_title": row[14],
             "source_deleted_at": row[12].isoformat() if row[12] else None,
             "output_deleted_at": row[13].isoformat() if row[13] else None
         } for row in rows]}
@@ -756,7 +780,7 @@ def get_job(job_id: str, x_worker_secret: str = Header(default=""),
             "output_storage_uri": job[7], "error": job[8],
             "download_url": make_download_url(job_id) if job[2] == "completed" and job[7] else None,
             "created_at": job[9].isoformat(), "updated_at": job[10].isoformat(),
-            "streamer_name": job[11],
+            "streamer_name": job[11], "stream_title": job[14],
             "source_deleted_at": job[12].isoformat() if job[12] else None,
             "output_deleted_at": job[13].isoformat() if job[13] else None,
             "clips": [{"start": c[0], "end": c[1], "score": float(c[2]) if c[2] is not None else None,
