@@ -10,14 +10,14 @@ Twitch VOD highlight pipeline.
 - Neon isolated branch: `twitch-highlights` in project `oriant`.
 
 ## Processing flow
-1. Submit a Twitch VOD URL and choose 25–100% output duration and resolution.
+1. Submit a Twitch VOD URL and submit a Twitch VOD and choose resolution; output duration is selected automatically at a 30% target (strictly above 25%).
 2. Worker downloads the publicly accessible VOD and stores the original in the private HF Bucket.
 3. Audio is converted to mono 16 kHz MP3 fragments. Each fragment is capped at 24 MB; boundaries are placed near detected silence where possible, with a short overlap to protect words when no silence is available.
 4. Fragments are transcribed using Groq `whisper-large-v3-turbo` with timestamped segments.
 5. A shared Neon-backed quota guard reserves no more than 6,600 audio seconds in a rolling hour and 27,000 seconds in 24 hours across all jobs. If the next fragment would exceed a limit, the job is persisted as `waiting_transcription`, its next eligible time is stored in Neon, and the worker exits so Railway Serverless can sleep.
 6. A lightweight Railway cron service checks every five minutes. It queries Neon directly and calls the worker only when a transcription job is due; it does not wake the video worker during the wait.
 7. After transcription, the test branch creates silent 1-fps visual proxies in 10-minute segments and sends the chronological video segments directly to Google Gemini 3.8 Flash through the Gemini Files API. Gemini returns timestamped candidate events; nearby transcript text from Groq is supplied as context. Temporary Gemini uploads are deleted after each segment, and the final visual analysis JSON is stored privately in the HF Bucket. The selector combines dialogue turns, questions, transcript-detected events, and Gemini visual events with pre/post context.
-8. The worker renders the requested 25–100% output duration with FFmpeg and uploads the final MP4 to the private HF Bucket.
+8. The worker renders the fixed automatic 30% output target with FFmpeg and uploads the final MP4 to the private HF Bucket.
 
 ## Important limits
 - Groq Free Tier limits are organization-wide. The application uses conservative internal caps: 6,600 audio seconds per rolling hour and 27,000 audio seconds per rolling day. Actual Groq account limits may differ; verify the current limits in Groq Console.
