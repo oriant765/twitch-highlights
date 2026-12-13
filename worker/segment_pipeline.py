@@ -8,7 +8,7 @@ from pathlib import Path
 
 from google.genai import types
 from gemini_video_pipeline import (
-    _configured_clients, _is_quota_error, _is_transient_error,
+    _configured_client_for_slot, _is_quota_error, _is_transient_error,
     _make_video_chunk, _wait_for_file, _parse_response, MODEL,
 )
 
@@ -23,7 +23,8 @@ def run(cmd):
 
 
 def _analyze_boundaries(source: Path, duration: int, folder: Path):
-    clients = _configured_clients()
+    # Segment boundary analysis is pinned to Gemini API key #4 by design.
+    clients = [_configured_client_for_slot(4)]
     candidates = []
     with tempfile.TemporaryDirectory(prefix="oriant-segment-analysis-") as tmp:
         tmpdir = Path(tmp)
