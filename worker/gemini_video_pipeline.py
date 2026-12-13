@@ -215,9 +215,11 @@ def analyze_video(source: Path, duration: int, transcript, folder: Path):
                     if interest < 4 or confidence < 0.25:
                         continue
                     events.append({
-                        "timestamp": round(chunk_start + local_start, 2),
-                        "start": round(chunk_start + max(0.0, local_start - 30), 2),
-                        "end": round(min(duration, chunk_start + local_end + 30), 2),
+                        "timestamp": round(chunk_start + (local_start + local_end) / 2.0, 2),
+                        "core_start": round(chunk_start + local_start, 2),
+                        "core_end": round(min(duration, chunk_start + local_end), 2),
+                        "start": round(chunk_start + max(0.0, local_start - 12), 2),
+                        "end": round(min(duration, chunk_start + local_end + 12), 2),
                         "interest": interest,
                         "event_detected": True,
                         "category": str(item.get("category", "gameplay"))[:80],
@@ -236,9 +238,11 @@ def analyze_video(source: Path, duration: int, transcript, folder: Path):
     events.sort(key=lambda x: (x["timestamp"], -x["interest"]))
     deduplicated = []
     for event in events:
+        # Keep separate moments even when they are only seconds apart.
+        # This tiny tolerance is only for duplicate detections of the same instant.
         previous = next(
             (old for old in reversed(deduplicated)
-             if abs(old["timestamp"] - event["timestamp"]) <= 20),
+             if abs(old["timestamp"] - event["timestamp"]) <= 2.0),
             None
         )
         if previous is None:
