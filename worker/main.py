@@ -361,6 +361,41 @@ def keep_worker_awake(stop_event: threading.Event):
         if stop_event.is_set():
             break
 
+def calculate_auto_target_percent(duration: int, transcript, vision_events) -> int:
+    """
+    Choose the final montage length from 30% to 90% after speech and video analysis.
+    More distinct, confident, high-interest events and sustained dialogue allow a
+    longer cut; sparse/uncertain material stays close to the 30% floor.
+    """
+    hours = max(0.25, float(duration) / 3600.0)
+    strong_events = []
+    for event in (vision_events or []):
+        try:
+            interest = max(0, min(10, int(event.get("interest", 0))))
+            confidence = max(0.0, min(1.0, float(event.get("confidence", 0))))
+            if interest >= 6 and confidence >= 0.45:
+                strong_events.append((interest, confidence))
+        except (TypeError, ValueError):
+            continue
+
+    # About five distinct strong visual moments per hour reaches the upper bound.
+    event_rate = len(strong_events) / hours
+    event_boost = min(60.0, event_rate * 12.0)
+
+    # Active, conversational streams get a modest boost even when visual events
+    # are subtle; silence or sparse transcripts do not inflate the target.
+    words = sum(len(str(segment.get("text", "").split())) for segment in transcript or [])
+    words_per_minute = words / max(1.0, float(duration) / 60.0)
+    dialogue_boost = min(15.0, max(0.0, (words_per_minute - 8.0) * 0.35))
+
+    # Weight event quality so low-confidence detections cannot inflate duration.
+    if strong_events:
+        quality = sum((interest / 10.0) * confidence for interest, confidence in strong_events) / len(strong_events)
+        event_boost *= 0.65 + 0.35 * quality
+    target = int(round(30.0 + event_boost + dialogue_boost))
+    return max(30, min(90, target))
+
+
 def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: int,
                quality: str, folder: Path, transcript):
     transcript_path = folder / "transcript.json"
@@ -381,7 +416,17 @@ def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: 
     upload_to_hf(vision_path, vision_uri)
     store_asset(job_id, "vision_analysis", vision_uri, "application/json", vision_path.stat().st_size)
 
-    target_seconds = min(source_duration, max(1, target_seconds))
+    target_percent = calculate_auto_target_percent(source_duration, transcript, vision_analysis.get("events", []))
+    target_seconds = max(1, int(source_duration * target_percent / 100))
+    with db() as conn:
+        conn.execute(
+            "UPDATE twitch_highlights.jobs SET target_percent = %s, updated_at = now() WHERE id = %s",
+            (target_percent, job_id)
+        )
+    logger.info(
+        "Automatically selected montage length: %s%% (%ss of %ss)",
+        target_percent, target_seconds, source_duration
+    )
     clips = select_highlights(transcript, source_duration, target_seconds, vision_analysis.get("events", []))
     with db() as conn:
         conn.execute("DELETE FROM twitch_highlights.clips WHERE job_id = %s", (job_id,))
