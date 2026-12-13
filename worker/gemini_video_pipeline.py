@@ -71,8 +71,8 @@ def _parse_response(text):
     if not text:
         raise RuntimeError("Gemini returned an empty video analysis")
     cleaned = text.strip()
-    cleaned = re.sub(r"^\`\`\`(?:json)?\\s*", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\\s*\`\`\`$", "", cleaned)
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError as exc:
