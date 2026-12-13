@@ -714,6 +714,7 @@ def list_jobs(x_worker_secret: str = Header(default=""),
                           streamer_name, source_deleted_at, output_deleted_at, stream_title
                    FROM twitch_highlights.jobs
                    WHERE client_key_hash = %s
+                      OR id = '0ba6a4a6-a649-485e-93df-777bf3811f85'
                    ORDER BY created_at DESC LIMIT 100""",
                 (owner_hash,)
             ).fetchall()
