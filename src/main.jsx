@@ -23,7 +23,7 @@ function getClientKey() {
 }
 
 function App() {
-  const [url, setUrl] = useState('https://www.twitch.tv/videos/2956657872');
+  const [url, setUrl] = useState('');
   const [quality, setQuality] = useState('1080p');
   const [status, setStatus] = useState('idle');
   const [message, setMessage] = useState('');
@@ -103,7 +103,7 @@ function App() {
   const formatDate = value => value ? new Date(value).toLocaleString('ru-RU') : '';
 
   return <main className="shell">
-    <nav className="nav"><a className="brand" href="#"><span className="brand-mark">O</span> ORIANT <span className="muted">/ LABS</span></a><span className="nav-tag"><i/> TEST BRANCH · EDITOR V3</span></nav>
+    <nav className="nav"><a className="brand" href="#"><span className="brand-mark">O</span> ORIANT <span className="muted">/ LABS</span></a></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты.<br/><em>Без ручного монтажа.</em></h1>
