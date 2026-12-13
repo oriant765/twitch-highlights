@@ -43,7 +43,7 @@ HIGHLIGHT_WORDS = {
 
 class JobRequest(BaseModel):
     vod_url: HttpUrl
-    target_percent: int = Field(default=25, ge=25, le=100)
+    target_percent: int = Field(default=30, ge=30, le=30)
     quality: str = "1080p"
 
 def db():
