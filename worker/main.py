@@ -87,6 +87,8 @@ def set_job(job_id, status, **fields):
         assignments.append(f"{key} = %s")
         values.append(value)
     values.append(job_id)
+    if status == "completed":
+        assignments.append("completed_at = COALESCE(completed_at, now())")
     with db() as conn:
         conn.execute(f"UPDATE twitch_highlights.jobs SET {', '.join(assignments)} WHERE id = %s", values)
 
@@ -114,6 +116,18 @@ def download_from_hf(remote_uri: str, local_path: Path):
     run(["hf", "buckets", "cp", remote_uri, str(local_path)], env=env)
     if not local_path.exists() or local_path.stat().st_size == 0:
         raise RuntimeError("Не удалось скачать файл из Hugging Face Bucket")
+
+
+def get_streamer_name(url: str):
+    """Resolve the Twitch channel display name from public VOD metadata."""
+    try:
+        raw = run(["yt-dlp", "--no-playlist", "--no-warnings", "--dump-single-json", "--skip-download", url])
+        info = json.loads(raw)
+        name = info.get("channel") or info.get("uploader") or info.get("creator")
+        return str(name).strip() if name else None
+    except Exception as exc:
+        logger.warning("Could not resolve Twitch streamer name: %s", exc)
+        return None
 
 
 def download_vod(url: str, folder: Path) -> Path:
@@ -508,6 +522,10 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
             folder = Path(temp)
             set_job(job_id, "downloading", error_message=None)
             source = download_vod(vod_url, folder)
+            streamer_name = get_streamer_name(vod_url)
+            if streamer_name:
+                with db() as conn:
+                    conn.execute("UPDATE twitch_highlights.jobs SET streamer_name = %s WHERE id = %s", (streamer_name, job_id))
             source_duration = probe_duration(source)
             target_seconds = max(1, int(source_duration * target_percent / 100))
             source_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/source{source.suffix.lower()}"
@@ -572,6 +590,20 @@ def resume_job(job_id: str):
         heartbeat.join(timeout=6)
         if heartbeat.is_alive():
             logger.warning("Keepalive thread for resumed job %s did not stop within 6 seconds", job_id)
+
+
+@app.on_event("startup")
+def ensure_schema():
+    """Add retention and display metadata columns without touching other schemas."""
+    with db() as conn:
+        conn.execute("""ALTER TABLE twitch_highlights.jobs
+            ADD COLUMN IF NOT EXISTS streamer_name text,
+            ADD COLUMN IF NOT EXISTS completed_at timestamptz,
+            ADD COLUMN IF NOT EXISTS source_deleted_at timestamptz,
+            ADD COLUMN IF NOT EXISTS output_deleted_at timestamptz""")
+        conn.execute("""UPDATE twitch_highlights.jobs
+            SET completed_at = updated_at
+            WHERE status = 'completed' AND completed_at IS NULL""")
 
 
 @app.get("/internal/keepalive")
@@ -662,7 +694,8 @@ def list_jobs(x_worker_secret: str = Header(default=""),
             rows = conn.execute(
                 """SELECT id, vod_url, status, target_percent, quality,
                           source_duration_seconds, output_duration_seconds,
-                          output_storage_uri, error_message, created_at, updated_at
+                          output_storage_uri, error_message, created_at, updated_at,
+                          streamer_name, source_deleted_at, output_deleted_at
                    FROM twitch_highlights.jobs
                    WHERE client_key_hash = %s
                    ORDER BY created_at DESC LIMIT 100""",
@@ -673,8 +706,11 @@ def list_jobs(x_worker_secret: str = Header(default=""),
             "target_percent": row[3], "quality": row[4],
             "source_duration_seconds": row[5], "output_duration_seconds": row[6],
             "output_storage_uri": row[7], "error": row[8],
-            "download_url": make_download_url(str(row[0])) if row[2] == "completed" else None,
-            "created_at": row[9].isoformat(), "updated_at": row[10].isoformat()
+            "download_url": make_download_url(str(row[0])) if row[2] == "completed" and row[7] else None,
+            "created_at": row[9].isoformat(), "updated_at": row[10].isoformat(),
+            "streamer_name": row[11],
+            "source_deleted_at": row[12].isoformat() if row[12] else None,
+            "output_deleted_at": row[13].isoformat() if row[13] else None
         } for row in rows]}
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Could not list jobs: {str(exc)[:300]}")
@@ -689,7 +725,8 @@ def get_job(job_id: str, x_worker_secret: str = Header(default=""),
             job = conn.execute(
                 """SELECT id, vod_url, status, target_percent, quality,
                           source_duration_seconds, output_duration_seconds,
-                          output_storage_uri, error_message, created_at, updated_at
+                          output_storage_uri, error_message, created_at, updated_at,
+                          streamer_name, source_deleted_at, output_deleted_at
                    FROM twitch_highlights.jobs WHERE id = %s AND client_key_hash = %s""",
                 (job_id, owner_hash)
             ).fetchone()
@@ -705,8 +742,11 @@ def get_job(job_id: str, x_worker_secret: str = Header(default=""),
             "target_percent": job[3], "quality": job[4],
             "source_duration_seconds": job[5], "output_duration_seconds": job[6],
             "output_storage_uri": job[7], "error": job[8],
-            "download_url": make_download_url(job_id) if job[2] == "completed" else None,
+            "download_url": make_download_url(job_id) if job[2] == "completed" and job[7] else None,
             "created_at": job[9].isoformat(), "updated_at": job[10].isoformat(),
+            "streamer_name": job[11],
+            "source_deleted_at": job[12].isoformat() if job[12] else None,
+            "output_deleted_at": job[13].isoformat() if job[13] else None,
             "clips": [{"start": c[0], "end": c[1], "score": float(c[2]) if c[2] is not None else None,
                        "reason": c[3], "position": c[4]} for c in clips]
         }
