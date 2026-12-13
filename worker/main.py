@@ -756,7 +756,7 @@ def get_job(job_id: str, x_worker_secret: str = Header(default="")):
                 """SELECT id, vod_url, status, target_percent, quality,
                           source_duration_seconds, output_duration_seconds,
                           output_storage_uri, error_message, created_at, updated_at,
-                          streamer_name, source_deleted_at, output_deleted_at
+                          streamer_name, source_deleted_at, output_deleted_at, stream_title
                    FROM twitch_highlights.jobs WHERE id = %s""",
                 (job_id,)
             ).fetchone()
