@@ -137,7 +137,7 @@ def _call_vision(batch, transcript, api_key):
             "model": VISION_MODEL,
             "messages": [{"role": "user", "content": content}],
             "temperature": 0.2,
-            "max_completion_tokens": 1400,
+            "max_completion_tokens": 900,
             "response_format": {"type": "json_object"}
         },
         timeout=300
