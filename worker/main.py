@@ -478,6 +478,16 @@ def calculate_auto_target_percent(duration: int, transcript, vision_events) -> i
     return max(30, min(90, target))
 
 
+def update_gemini_progress(job_id: str, completed: int, total: int):
+    with db() as conn:
+        conn.execute(
+            """UPDATE twitch_highlights.jobs
+               SET gemini_completed_segments = %s, gemini_total_segments = %s, updated_at = now()
+               WHERE id = %s""",
+            (completed, total, job_id)
+        )
+
+
 def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: int,
                quality: str, folder: Path, transcript):
     transcript_path = folder / "transcript.json"
@@ -491,7 +501,10 @@ def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: 
     store_asset(job_id, "transcript", transcript_uri, "application/json", transcript_path.stat().st_size)
 
     set_job(job_id, "analyzing")
-    vision_analysis = analyze_video(source, source_duration, transcript, folder)
+    vision_analysis = analyze_video(
+        source, source_duration, transcript, folder,
+        progress_callback=lambda completed, total: update_gemini_progress(job_id, completed, total)
+    )
     vision_path = folder / "vision_analysis.json"
     vision_path.write_text(json.dumps(vision_analysis, ensure_ascii=False, indent=2), encoding="utf-8")
     vision_uri = f"hf://buckets/{HF_BUCKET}/{job_id}/vision_analysis.json"
@@ -646,7 +659,9 @@ def ensure_schema():
             ADD COLUMN IF NOT EXISTS stream_title text,
             ADD COLUMN IF NOT EXISTS completed_at timestamptz,
             ADD COLUMN IF NOT EXISTS source_deleted_at timestamptz,
-            ADD COLUMN IF NOT EXISTS output_deleted_at timestamptz""")
+            ADD COLUMN IF NOT EXISTS output_deleted_at timestamptz,
+            ADD COLUMN IF NOT EXISTS gemini_completed_segments integer NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS gemini_total_segments integer NOT NULL DEFAULT 0""")
         conn.execute("""UPDATE twitch_highlights.jobs
             SET completed_at = updated_at
             WHERE status = 'completed' AND completed_at IS NULL""")
@@ -739,7 +754,10 @@ def list_jobs(x_worker_secret: str = Header(default="")):
                 """SELECT id, vod_url, status, target_percent, quality,
                           source_duration_seconds, output_duration_seconds,
                           output_storage_uri, error_message, created_at, updated_at,
-                          streamer_name, source_deleted_at, output_deleted_at, stream_title
+                          streamer_name, source_deleted_at, output_deleted_at, stream_title,
+                          gemini_completed_segments, gemini_total_segments,
+                          (SELECT count(*) FROM twitch_highlights.transcription_chunks tc WHERE tc.job_id = twitch_highlights.jobs.id AND tc.status = 'completed'),
+                          (SELECT count(*) FROM twitch_highlights.transcription_chunks tc WHERE tc.job_id = twitch_highlights.jobs.id)
                    FROM twitch_highlights.jobs
                    ORDER BY created_at DESC LIMIT 100"""
             ).fetchall()
@@ -771,6 +789,8 @@ def list_jobs(x_worker_secret: str = Header(default="")):
             "download_url": make_download_url(str(row[0])) if row[2] == "completed" and row[7] else None,
             "created_at": row[9].isoformat(), "updated_at": row[10].isoformat(),
             "streamer_name": row[11], "stream_title": row[14],
+            "gemini_completed_segments": row[15], "gemini_total_segments": row[16],
+            "groq_completed_chunks": row[17], "groq_total_chunks": row[18],
             "source_deleted_at": row[12].isoformat() if row[12] else None,
             "output_deleted_at": row[13].isoformat() if row[13] else None
         } for row in rows]}
@@ -786,7 +806,10 @@ def get_job(job_id: str, x_worker_secret: str = Header(default="")):
                 """SELECT id, vod_url, status, target_percent, quality,
                           source_duration_seconds, output_duration_seconds,
                           output_storage_uri, error_message, created_at, updated_at,
-                          streamer_name, source_deleted_at, output_deleted_at, stream_title
+                          streamer_name, source_deleted_at, output_deleted_at, stream_title,
+                          gemini_completed_segments, gemini_total_segments,
+                          (SELECT count(*) FROM twitch_highlights.transcription_chunks tc WHERE tc.job_id = twitch_highlights.jobs.id AND tc.status = 'completed'),
+                          (SELECT count(*) FROM twitch_highlights.transcription_chunks tc WHERE tc.job_id = twitch_highlights.jobs.id)
                    FROM twitch_highlights.jobs WHERE id = %s""",
                 (job_id,)
             ).fetchone()
@@ -805,6 +828,8 @@ def get_job(job_id: str, x_worker_secret: str = Header(default="")):
             "download_url": make_download_url(job_id) if job[2] == "completed" and job[7] else None,
             "created_at": job[9].isoformat(), "updated_at": job[10].isoformat(),
             "streamer_name": job[11], "stream_title": job[14],
+            "gemini_completed_segments": job[15], "gemini_total_segments": job[16],
+            "groq_completed_chunks": job[17], "groq_total_chunks": job[18],
             "source_deleted_at": job[12].isoformat() if job[12] else None,
             "output_deleted_at": job[13].isoformat() if job[13] else None,
             "clips": [{"start": c[0], "end": c[1], "score": float(c[2]) if c[2] is not None else None,
