@@ -30,10 +30,10 @@ def _transcript_for_window(transcript, start, end):
         seg_end = float(segment.get("end", seg_start))
         if seg_end < start or seg_start > end:
             continue
-        text = re.sub(r"\\s+", " ", str(segment.get("text", ""))).strip()
+        text = re.sub(r"\s+", " ", str(segment.get("text", ""))).strip()
         if text:
             rows.append(f"[{max(0, int(seg_start - start))}s] {text}")
-    joined = "\\n".join(rows)
+    joined = "\n".join(rows)
     return joined[:16000] or "No transcript available for this section."
 
 
