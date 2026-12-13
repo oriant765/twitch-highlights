@@ -83,28 +83,36 @@ def _parse_response(text):
     return events
 
 
-def _analyze_chunk(client, source: Path, chunk_start: int, chunk_duration: int,
+class GeminiKeysExhausted(RuntimeError):
+    """All configured Gemini API keys are temporarily rate-limited or unavailable."""
+
+
+def _is_quota_error(exc):
+    status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    message = str(exc).lower()
+    return status == 429 or any(marker in message for marker in (
+        "429", "resource_exhausted", "resource exhausted", "quota exceeded",
+        "requests per day", "rate limit"
+    ))
+
+
+def _is_transient_error(exc):
+    status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    message = str(exc).lower()
+    return status in (500, 502, 503, 504) or any(marker in message for marker in (
+        "500", "502", "503", "504", "temporarily unavailable",
+        "internal server error", "service unavailable"
+    ))
+
+
+def _analyze_chunk(clients, source: Path, chunk_start: int, chunk_duration: int,
                    transcript, temp_dir: Path, chunk_index: int):
     proxy = temp_dir / f"gemini_video_{chunk_index:04d}.mp4"
     _make_video_chunk(source, chunk_start, chunk_duration, proxy)
-    uploaded = None
-    try:
-        logger.info(
-            "Uploading visual chunk %s (%ss-%ss, %s bytes) to Gemini",
-            chunk_index + 1, chunk_start, chunk_start + chunk_duration, proxy.stat().st_size
-        )
-        uploaded = client.files.upload(
-            file=proxy,
-            config=types.UploadFileConfig(
-                mime_type="video/mp4",
-                display_name=f"oriant-twitch-highlights-{chunk_index + 1}"
-            )
-        )
-        uploaded = _wait_for_file(client, uploaded)
-        transcript_context = _transcript_for_window(
-            transcript, chunk_start, chunk_start + chunk_duration
-        )
-        prompt = f"""
+    transcript_context = _transcript_for_window(
+        transcript, chunk_start, chunk_start + chunk_duration
+    )
+    prompt = f"""
 You are an expert editor finding the best moments in a gaming livestream.
 Analyze the ENTIRE attached video chronologically. The attached clip starts at
 global VOD timestamp {chunk_start} seconds and is a silent visual proxy sampled
@@ -142,50 +150,93 @@ events. If uncertain, lower confidence. Return only valid JSON:
 Interest is an integer from 0 to 10. Only include real candidate moments; do not
 fill the response with ordinary uneventful gameplay. Use precise timestamps.
 """
-        last_error = None
-        for attempt in range(5):
-            try:
-                response = client.models.generate_content(
-                    model=MODEL,
-                    contents=[uploaded, prompt],
-                    config=types.GenerateContentConfig(
-                        temperature=0.2,
-                        max_output_tokens=8192,
-                        response_mime_type="application/json"
-                    )
-                )
-                return _parse_response(response.text)
-            except Exception as exc:
-                last_error = exc
-                status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-                message = str(exc).lower()
-                retryable = status in (429, 500, 502, 503, 504) or any(
-                    marker in message for marker in ("429", "503", "resource exhausted", "temporarily unavailable")
-                )
-                if not retryable or attempt == 4:
-                    raise
-                delay = min(90, 15 * (attempt + 1))
-                logger.warning("Gemini request retry %s after %ss: %s", attempt + 1, delay, exc)
-                time.sleep(delay)
-        raise RuntimeError(f"Gemini request failed: {last_error}")
-    finally:
-        if uploaded is not None:
-            try:
-                client.files.delete(name=uploaded.name)
-            except Exception:
-                logger.warning("Could not delete temporary Gemini file %s", uploaded.name, exc_info=True)
+    last_error = None
+    for key_index, client in enumerate(clients, 1):
+        uploaded = None
         try:
-            proxy.unlink(missing_ok=True)
-        except OSError:
-            pass
+            logger.info(
+                "Gemini visual chunk %s using API key slot %s/%s",
+                chunk_index + 1, key_index, len(clients)
+            )
+            uploaded = client.files.upload(
+                file=proxy,
+                config=types.UploadFileConfig(
+                    mime_type="video/mp4",
+                    display_name=f"oriant-twitch-highlights-{chunk_index + 1}"
+                )
+            )
+            uploaded = _wait_for_file(client, uploaded)
+            for attempt in range(3):
+                try:
+                    response = client.models.generate_content(
+                        model=MODEL,
+                        contents=[uploaded, prompt],
+                        config=types.GenerateContentConfig(
+                            temperature=0.2,
+                            max_output_tokens=8192,
+                            response_mime_type="application/json"
+                        )
+                    )
+                    return _parse_response(response.text)
+                except Exception as exc:
+                    last_error = exc
+                    if _is_quota_error(exc):
+                        logger.warning("Gemini key slot %s reached its quota; switching key", key_index)
+                        break
+                    if _is_transient_error(exc):
+                        if attempt < 2:
+                            delay = 10 * (attempt + 1)
+                            logger.warning(
+                                "Gemini temporary server error on key slot %s; retrying in %ss: %s",
+                                key_index, delay, exc
+                            )
+                            time.sleep(delay)
+                            continue
+                        logger.warning("Gemini key slot %s remains unavailable; switching key", key_index)
+                        break
+                    raise
+        except Exception as exc:
+            last_error = exc
+            if _is_quota_error(exc):
+                logger.warning("Gemini upload/key slot %s reached quota; switching key", key_index)
+            elif _is_transient_error(exc):
+                logger.warning("Gemini key slot %s temporarily unavailable: %s", key_index, exc)
+            else:
+                raise
+        finally:
+            if uploaded is not None:
+                try:
+                    client.files.delete(name=uploaded.name)
+                except Exception:
+                    logger.warning("Could not delete temporary Gemini file %s", uploaded.name, exc_info=True)
+    try:
+        proxy.unlink(missing_ok=True)
+    except OSError:
+        pass
+    raise GeminiKeysExhausted(
+        f"All {len(clients)} Gemini API keys are currently rate-limited or unavailable. "
+        f"Last error: {str(last_error)[:1500]}"
+    )
 
+
+def _configured_clients():
+    keys = []
+    raw_list = os.getenv("GEMINI_API_KEYS", "")
+    for value in re.split(r"[,;\s]+", raw_list):
+        value = value.strip()
+        if value and value not in keys:
+            keys.append(value)
+    for name in ("GEMINI_API_KEY",) + tuple(f"GEMINI_API_KEY_{i}" for i in range(2, 21)):
+        value = os.getenv(name, "").strip()
+        if value and value not in keys:
+            keys.append(value)
+    if not keys:
+        raise RuntimeError("At least one Gemini API key is required")
+    logger.info("Configured %s Gemini API key(s) for automatic rotation", len(keys))
+    return [genai.Client(api_key=key) for key in keys]
 
 def analyze_video(source: Path, duration: int, transcript, folder: Path):
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is required for Gemini video analysis")
-
-    client = genai.Client(api_key=api_key)
+    clients = _configured_clients()
     events = []
     section_summaries = []
     chunk_count = (int(duration) + CHUNK_SECONDS - 1) // CHUNK_SECONDS
@@ -199,7 +250,7 @@ def analyze_video(source: Path, duration: int, transcript, folder: Path):
                 index + 1, chunk_count, chunk_start, chunk_start + chunk_duration
             )
             chunk_events = _analyze_chunk(
-                client, source, chunk_start, chunk_duration,
+                clients, source, chunk_start, chunk_duration,
                 transcript, temp_dir, index
             )
             for item in chunk_events:
