@@ -219,6 +219,18 @@ fill the response with ordinary uneventful gameplay. Use precise timestamps.
     )
 
 
+def _configured_client_for_slot(slot: int):
+    """Create a client for one explicitly selected Gemini key slot."""
+    if slot < 1 or slot > 20:
+        raise ValueError("Gemini key slot must be between 1 and 20")
+    name = "GEMINI_API_KEY" if slot == 1 else f"GEMINI_API_KEY_{slot}"
+    key = os.getenv(name, "").strip()
+    if not key:
+        raise RuntimeError(f"{name} is not configured")
+    logger.info("Using Gemini API key slot %s", slot)
+    return genai.Client(api_key=key)
+
+
 def _configured_clients():
     keys = []
     raw_list = os.getenv("GEMINI_API_KEYS", "")
