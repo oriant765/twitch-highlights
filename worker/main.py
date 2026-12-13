@@ -770,7 +770,7 @@ def list_jobs(x_worker_secret: str = Header(default="")):
                             "UPDATE twitch_highlights.jobs SET stream_title = %s WHERE id = %s",
                             (stream_title, row[0])
                         )
-                        row = row[:14] + (stream_title,)
+                        row = row[:14] + (stream_title,) + row[15:]
                 if not row[11]:
                     streamer_name = get_streamer_name(row[1])
                     if streamer_name:
