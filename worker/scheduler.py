@@ -33,6 +33,13 @@ def cleanup_expired():
     deleted_sources = 0
     deleted_outputs = 0
     with psycopg.connect(DATABASE_URL, connect_timeout=10) as conn:
+        conn.execute("""ALTER TABLE twitch_highlights.jobs
+            ADD COLUMN IF NOT EXISTS streamer_name text,
+            ADD COLUMN IF NOT EXISTS completed_at timestamptz,
+            ADD COLUMN IF NOT EXISTS source_deleted_at timestamptz,
+            ADD COLUMN IF NOT EXISTS output_deleted_at timestamptz""")
+        conn.execute("""UPDATE twitch_highlights.jobs SET completed_at = updated_at
+            WHERE status = 'completed' AND completed_at IS NULL""")
         source_jobs = conn.execute(
             """SELECT id, source_storage_uri FROM twitch_highlights.jobs
                WHERE status = 'completed'
