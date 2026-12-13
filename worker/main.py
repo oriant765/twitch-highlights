@@ -261,7 +261,7 @@ def select_highlights(transcript, duration: int, target_seconds: int, vision_eve
         core_end = max(core_start + 1.0, min(float(duration), float(event.get("core_end", anchor + 8.0))))
         # Keep each detected event as its own clip. Context is added around the
         # actual event, then neighboring event clips are separated at their midpoint.
-        start = max(0.0, core_start - 12.0)
+        start = max(0.0, core_start - 5.0)
         end = min(float(duration), core_end + 12.0)
         score, density, markers, questions, turns, events, visual = metrics(start, end)
         score += 30.0 + interest * 2.0 + confidence * 10.0
@@ -270,7 +270,7 @@ def select_highlights(transcript, duration: int, target_seconds: int, vision_eve
         candidates.append({
             "start": start, "end": end, "core_start": core_start, "core_end": core_end,
             "is_vision_event": True, "score": round(score, 3),
-            "reason": f"separate visual {category}: {description}; 12s context where available"
+            "reason": f"separate visual {category}: {description}; 5s lead-in and 12s aftermath where available"
         })
 
     # Never merge separate visual events just because they are close together.
