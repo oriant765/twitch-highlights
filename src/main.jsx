@@ -130,7 +130,6 @@ function App() {
         <div className="job-list">{jobs.map(job => <article className="job-card" key={job.id}>
           <div className="job-top"><div><strong>{job.stream_title || job.streamer_name || 'Twitch VOD'}</strong><small>{formatDate(job.created_at)}</small></div><span className={'status-pill '+job.status}>{statusLabels[job.status] || job.status}</span></div>
           <div className="job-meta"><span>Цель: {job.target_percent}%</span><span>{job.quality}</span><span>Исходник: {formatDuration(job.source_duration_seconds)}</span><span>Итог: {formatDuration(job.output_duration_seconds)}</span></div>
-          {job.status === 'completed' && <p className="job-retention">Исходный стрим хранится 7 дней, готовое видео — 14 дней после завершения нарезки.</p>}
           {job.status === 'completed' && !job.download_url && <p className="job-retention">Срок хранения готового видео истёк — файл удалён из хранилища.</p>}
           {job.status !== 'completed' && job.status !== 'failed' && <div className="job-progress"><span/></div>}
           {job.error && <p className="job-error">{job.error}</p>}
