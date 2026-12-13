@@ -242,21 +242,34 @@ def select_highlights(transcript, duration: int, target_seconds: int, vision_eve
         if not event.get("event_detected") and (interest < 7 or confidence < 0.45):
             continue
         anchor = max(0.0, min(float(duration), float(event.get("timestamp", 0))))
-        start = max(0.0, float(event.get("start", anchor - 38.0)))
-        end = min(float(duration), float(event.get("end", anchor + 32.0)))
-        if end <= start:
-            start = max(0.0, anchor - 38.0)
-            end = min(float(duration), anchor + 32.0)
-        if end - start < 35:
-            start = max(0.0, end - 65.0)
+        core_start = max(0.0, min(float(duration), float(event.get("core_start", anchor))))
+        core_end = max(core_start + 1.0, min(float(duration), float(event.get("core_end", anchor + 8.0))))
+        # Keep each detected event as its own clip. Context is added around the
+        # actual event, then neighboring event clips are separated at their midpoint.
+        start = max(0.0, core_start - 12.0)
+        end = min(float(duration), core_end + 12.0)
         score, density, markers, questions, turns, events, visual = metrics(start, end)
-        score += 14.0 + interest * 1.8 + confidence * 8.0
+        score += 30.0 + interest * 2.0 + confidence * 10.0
         description = str(event.get("description", "visual event"))[:110]
         category = str(event.get("category", "gameplay"))[:40]
         candidates.append({
-            "start": start, "end": end, "score": round(score, 3),
-            "reason": f"visual {category}: {description}; context before and after event"
+            "start": start, "end": end, "core_start": core_start, "core_end": core_end,
+            "is_vision_event": True, "score": round(score, 3),
+            "reason": f"separate visual {category}: {description}; 12s context where available"
         })
+
+    # Never merge separate visual events just because they are close together.
+    # If their context windows touch, divide the gap at its midpoint so each event
+    # remains a separately rendered clip with its own lead-in and payoff.
+    vision_candidates = sorted(
+        [item for item in candidates if item.get("is_vision_event")],
+        key=lambda item: item["core_start"]
+    )
+    for previous, following in zip(vision_candidates, vision_candidates[1:]):
+        if previous["core_end"] <= following["core_start"]:
+            boundary = (previous["core_end"] + following["core_start"]) / 2.0
+            previous["end"] = min(previous["end"], boundary)
+            following["start"] = max(following["start"], boundary)
 
     if not candidates:
         candidates = [{
@@ -364,12 +377,13 @@ def keep_worker_awake(stop_event: threading.Event):
 def calculate_auto_target_percent(duration: int, transcript, vision_events) -> int:
     """
     Conservative content-based duration estimate.
-    Only distinct, high-confidence, high-interest visual events increase the
-    target materially. Raw model event count is deliberately not trusted.
+    Every distinct high-confidence, high-interest visual event contributes,
+    even when moments occur seconds apart. Only near-identical detections are merged.
     """
     hours = max(0.25, float(duration) / 3600.0)
 
-    # Count at most one event per 90-second span, and require strong evidence.
+    # Count every genuinely separate high-quality event, regardless of spacing.
+    # Only collapse near-identical detections (<=2s), which are likely model duplicates.
     strong_events = []
     for event in (vision_events or []):
         try:
@@ -384,7 +398,7 @@ def calculate_auto_target_percent(duration: int, transcript, vision_events) -> i
     strong_events.sort(key=lambda item: item[0])
     distinct_events = []
     for event in strong_events:
-        if not distinct_events or event[0] - distinct_events[-1][0] >= 90:
+        if not distinct_events or event[0] - distinct_events[-1][0] > 2.0:
             distinct_events.append(event)
         elif event[1] * event[2] > distinct_events[-1][1] * distinct_events[-1][2]:
             distinct_events[-1] = event
