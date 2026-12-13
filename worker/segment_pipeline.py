@@ -170,7 +170,7 @@ def create_segments(source: Path, duration: int, folder: Path):
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-ss", str(segment["start"]), "-i", str(source),
             "-t", str(segment["end"] - segment["start"]),
-            "-map", "0", "-c:v", "libx264", "-preset", "veryfast",
+            "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
             "-crf", "22", "-c:a", "aac", "-b:a", "160k",
             "-movflags", "+faststart", str(output)
         ])
