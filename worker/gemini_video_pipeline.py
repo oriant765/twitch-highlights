@@ -218,7 +218,7 @@ def analyze_video(source: Path, duration: int, transcript, folder: Path):
                         "timestamp": round(chunk_start + (local_start + local_end) / 2.0, 2),
                         "core_start": round(chunk_start + local_start, 2),
                         "core_end": round(min(duration, chunk_start + local_end), 2),
-                        "start": round(chunk_start + max(0.0, local_start - 12), 2),
+                        "start": round(chunk_start + max(0.0, local_start - 5), 2),
                         "end": round(min(duration, chunk_start + local_end + 12), 2),
                         "interest": interest,
                         "event_detected": True,
