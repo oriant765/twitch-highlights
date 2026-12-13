@@ -108,7 +108,7 @@ function App() {
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты.<br/><em>Без ручного монтажа.</em></h1>
       <p className="lead">Монтажёр v3 анализирует речь и кадры самого видео. Диалоги, вопросы и реакции получают высокий приоритет, а смерти, бои, победы и другие игровые события ищутся по изображению и сохраняются вместе с контекстом до и после события.</p>
-      <div className="stats"><div><b>30%+</b><small>ДЛИТЕЛЬНОСТЬ ИТОГА</small></div><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
+      <div className="stats"><div><b>30–90%</b><small>АВТОДЛИТЕЛЬНОСТЬ</small></div><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
     </section>
     <section className="panel">
       <div className="panel-head"><div><span className="step">01</span><h2>Новый проект</h2></div><span className="private">● PRIVATE PROCESSING</span></div>
@@ -116,7 +116,7 @@ function App() {
         <label htmlFor="vod">ССЫЛКА НА TWITCH VOD</label>
         <div className="urlbox"><span className="twitch">▣</span><input id="vod" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://www.twitch.tv/videos/..." required/><span className="paste">VOD URL</span></div>
         <div className="options">
-          <div className="option duration-fixed"><label>ДЛИТЕЛЬНОСТЬ ГОТОВОГО ВИДЕО</label><div className="fixed-duration"><strong>БОЛЕЕ 25%</strong><span>Автоматически — ориентир 30% исходного VOD</span></div><small>Длительность подбирается автоматически по интересным моментам</small></div>
+          <div className="option duration-fixed"><label>ДЛИТЕЛЬНОСТЬ ГОТОВОГО ВИДЕО</label><div className="fixed-duration"><strong>30–90% · АВТО</strong><span>Система сама рассчитает длину по количеству и качеству интересных моментов</span></div><small>От 30% до 90% исходного VOD. Чем больше сильных моментов и содержательного диалога, тем длиннее итоговая нарезка.</small></div>
           <div className="option"><label>КАЧЕСТВО</label><select value={quality} onChange={e=>setQuality(e.target.value)}><option>1080p</option><option>720p</option><option>480p</option></select><small>Выходной MP4</small></div>
         </div>
         <button className="submit" disabled={status==='loading'}>{status==='loading'?'СОЗДАЁМ ЗАДАЧУ…':'ПОДГОТОВИТЬ НАРЕЗКУ'} <span>↗</span></button>
