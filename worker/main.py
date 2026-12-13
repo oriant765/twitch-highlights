@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
 from groq_pipeline import prepare_groq_chunks, transcribe_pending_chunks
-from vision_pipeline import analyze_video
+from gemini_video_pipeline import analyze_video
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("twitch-highlights-worker")
@@ -410,6 +410,8 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
             raise RuntimeError("DATABASE_URL and HF_TOKEN must be configured")
         if not os.getenv("GROQ_API_KEY"):
             raise RuntimeError("GROQ_API_KEY не настроен в Railway")
+        if not os.getenv("GEMINI_API_KEY"):
+            raise RuntimeError("GEMINI_API_KEY не настроен в Railway")
         if quality not in QUALITY_HEIGHTS:
             raise RuntimeError("Unsupported output quality")
         with tempfile.TemporaryDirectory(prefix=f"th-{job_id[:8]}-") as temp:
@@ -518,10 +520,11 @@ def health():
     return {
         "ok": True,
         "service": "twitch-highlights-worker",
-        "pipeline": "groq-whisper-qwen-vision-ffmpeg-hf",
+        "pipeline": "groq-whisper-gemini-native-video-ffmpeg-hf",
         "database_configured": bool(DATABASE_URL),
         "hf_configured": bool(HF_TOKEN),
         "groq_configured": bool(os.getenv("GROQ_API_KEY")),
+        "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
     }
 
 @app.post("/jobs", status_code=202)
