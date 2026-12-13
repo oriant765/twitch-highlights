@@ -21,6 +21,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
 from groq_pipeline import prepare_groq_chunks, transcribe_pending_chunks
 from gemini_video_pipeline import analyze_video, GeminiKeysExhausted
+from segment_pipeline import create_segments
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("twitch-highlights-worker")
@@ -637,6 +638,76 @@ def resume_job(job_id: str):
             logger.warning("Keepalive thread for resumed job %s did not stop within 6 seconds", job_id)
 
 
+
+
+
+def process_segment_job(segment_job_id: str, source_job_id: str):
+    stop = threading.Event()
+    heartbeat = threading.Thread(target=keep_worker_awake, args=(stop,), daemon=True)
+    heartbeat.start()
+    try:
+        with db() as conn:
+            row = conn.execute(
+                """SELECT output_storage_uri, output_duration_seconds, stream_title
+                   FROM twitch_highlights.jobs WHERE id = %s AND status = 'completed'""",
+                (source_job_id,)
+            ).fetchone()
+        if not row or not row[0]:
+            raise RuntimeError("Исходное готовое видео не найдено или срок его хранения истёк")
+        source_uri, duration, title = row
+        with db() as conn:
+            conn.execute(
+                "UPDATE twitch_highlights.segment_jobs SET status='analyzing', updated_at=now() WHERE id=%s",
+                (segment_job_id,)
+            )
+        with tempfile.TemporaryDirectory(prefix=f"th-segments-{segment_job_id[:8]}-") as tmp:
+            folder = Path(tmp)
+            source = folder / "highlights-source.mp4"
+            download_from_hf(source_uri, source)
+            segments = create_segments(source, int(duration), folder)
+            results = []
+            for index, segment in enumerate(segments, 1):
+                uri = f"hf://buckets/{HF_BUCKET}/segments/{segment_job_id}/segment-{index:03d}.mp4"
+                upload_to_hf(segment["path"], uri)
+                results.append({
+                    "index": index, "storage_uri": uri,
+                    "start_seconds": segment["start"], "end_seconds": segment["end"],
+                    "duration_seconds": segment["duration_seconds"],
+                    "reason": segment["reason"],
+                    "boundary_confidence": segment.get("boundary_confidence", 1.0)
+                })
+            with db() as conn:
+                conn.execute(
+                    """UPDATE twitch_highlights.segment_jobs
+                       SET status='completed', segments=%s, error_message=NULL, updated_at=now()
+                       WHERE id=%s""",
+                    (json.dumps(results, ensure_ascii=False), segment_job_id)
+                )
+    except Exception as exc:
+        logger.exception("Segment job %s failed", segment_job_id)
+        try:
+            with db() as conn:
+                conn.execute(
+                    """UPDATE twitch_highlights.segment_jobs
+                       SET status='failed', error_message=%s, updated_at=now()
+                       WHERE id=%s""",
+                    (str(exc)[:4000], segment_job_id)
+                )
+        except Exception:
+            logger.exception("Could not save segment job failure")
+    finally:
+        stop.set()
+        heartbeat.join(timeout=6)
+
+
+def make_segment_download_url(segment_job_id: str, index: int) -> str:
+    expires = int(time.time()) + 7200
+    payload = f"{segment_job_id}:{index}:{expires}"
+    signature = hmac.new(WORKER_API_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "twitch-highlights-worker-production.up.railway.app")
+    return f"https://{domain}/segment-download/{segment_job_id}/{index}?expires={expires}&sig={signature}"
+
+
 @app.on_event("startup")
 def ensure_schema():
     """Add retention and display metadata columns without touching other schemas."""
@@ -650,6 +721,15 @@ def ensure_schema():
         conn.execute("""UPDATE twitch_highlights.jobs
             SET completed_at = updated_at
             WHERE status = 'completed' AND completed_at IS NULL""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS twitch_highlights.segment_jobs (
+            id uuid PRIMARY KEY,
+            source_job_id uuid NOT NULL REFERENCES twitch_highlights.jobs(id) ON DELETE CASCADE,
+            status text NOT NULL DEFAULT 'queued',
+            segments jsonb NOT NULL DEFAULT '[]'::jsonb,
+            error_message text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        )""")
 
 
 @app.get("/internal/keepalive")
@@ -814,6 +894,89 @@ def get_job(job_id: str, x_worker_secret: str = Header(default="")):
         raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Could not read job: {str(exc)[:300]}")
+
+
+
+
+
+@app.post("/segment-jobs", status_code=202)
+def create_segment_job(payload: dict, background: BackgroundTasks,
+                       x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    try:
+        source_job_id = str(uuid.UUID(str(payload.get("source_job_id", ""))))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Некорректный ID исходного проекта")
+    with db() as conn:
+        source = conn.execute(
+            """SELECT status, output_storage_uri, output_duration_seconds
+               FROM twitch_highlights.jobs WHERE id=%s""",
+            (source_job_id,)
+        ).fetchone()
+        if not source or source[0] != "completed" or not source[1] or not source[2]:
+            raise HTTPException(status_code=409, detail="Выбери проект с готовым видео, доступным в хранилище")
+        segment_id = str(uuid.uuid4())
+        conn.execute(
+            "INSERT INTO twitch_highlights.segment_jobs (id, source_job_id, status) VALUES (%s,%s,'queued')",
+            (segment_id, source_job_id)
+        )
+    background.add_task(process_segment_job, segment_id, source_job_id)
+    return {"id": segment_id, "status": "queued"}
+
+
+@app.get("/segment-jobs")
+def list_segment_jobs(x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT sj.id, sj.source_job_id, sj.status, sj.segments, sj.error_message,
+                      sj.created_at, sj.updated_at, j.stream_title
+               FROM twitch_highlights.segment_jobs sj
+               JOIN twitch_highlights.jobs j ON j.id=sj.source_job_id
+               ORDER BY sj.created_at DESC LIMIT 100"""
+        ).fetchall()
+    return {"segment_jobs": [{
+        "id": str(r[0]), "source_job_id": str(r[1]), "status": r[2],
+        "segments": [
+            {**item, "download_url": make_segment_download_url(str(r[0]), int(item["index"]))}
+            for item in (r[3] or [])
+        ],
+        "error": r[4], "created_at": r[5].isoformat(), "updated_at": r[6].isoformat(),
+        "stream_title": r[7]
+    } for r in rows]}
+
+
+@app.get("/segment-download/{segment_job_id}/{index}")
+def download_segment(segment_job_id: str, index: int, expires: int, sig: str):
+    now = int(time.time())
+    payload = f"{segment_job_id}:{index}:{expires}"
+    expected = hmac.new(WORKER_API_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    if expires < now or expires > now + 7200 or not hmac.compare_digest(expected, sig):
+        raise HTTPException(status_code=403, detail="Invalid or expired download link")
+    with db() as conn:
+        row = conn.execute(
+            "SELECT segments FROM twitch_highlights.segment_jobs WHERE id=%s AND status='completed'",
+            (segment_job_id,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Segments not found")
+    item = next((x for x in (row[0] or []) if int(x.get("index", -1)) == index), None)
+    if not item:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    fd, local_path = tempfile.mkstemp(prefix="oriant-segment-", suffix=".mp4")
+    os.close(fd)
+    os.unlink(local_path)
+    try:
+        download_from_hf(item["storage_uri"], Path(local_path))
+        return FileResponse(local_path, media_type="video/mp4",
+            filename=f"oriant-segment-{index:03d}.mp4",
+            background=BackgroundTask(os.remove, local_path))
+    except Exception as exc:
+        try:
+            os.remove(local_path)
+        except OSError:
+            pass
+        raise HTTPException(status_code=502, detail=f"Could not retrieve segment: {str(exc)[:300]}")
 
 
 @app.get("/download/{job_id}")
