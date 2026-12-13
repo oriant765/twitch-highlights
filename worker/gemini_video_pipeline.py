@@ -77,10 +77,21 @@ def _parse_response(text):
         data = json.loads(cleaned)
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Gemini returned invalid JSON: {cleaned[:1000]}") from exc
-    events = data.get("events", [])
+    # Gemini may return either the documented object shape
+    # {"events": [...]} or the event array directly.
+    if isinstance(data, list):
+        events = data
+    elif isinstance(data, dict):
+        events = data.get("events", [])
+    else:
+        raise RuntimeError("Gemini response must be a JSON object or an events array")
     if not isinstance(events, list):
         raise RuntimeError("Gemini response does not contain an events array")
-    return events
+    # Ignore malformed entries rather than failing the entire VOD analysis.
+    valid_events = [item for item in events if isinstance(item, dict)]
+    if len(valid_events) != len(events):
+        logger.warning("Gemini returned %s non-object event item(s); skipping them", len(events) - len(valid_events))
+    return valid_events
 
 
 class GeminiKeysExhausted(RuntimeError):
