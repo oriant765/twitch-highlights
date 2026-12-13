@@ -130,7 +130,7 @@ def choose_segments(duration: int, candidates):
         score, path = best[i]
         for j in range(i + 1, n):
             length = points[j] - points[i]
-            if length > 390:
+            if length > 360:
                 break
             if length < 240 and j != n - 1:
                 continue
