@@ -5,7 +5,7 @@ import './style.css';
 const statusLabels = {
   queued: 'В очереди',
   downloading: 'Загрузка исходного VOD',
-  analyzing: 'Groq Whisper распознаёт речь и выбирает моменты',
+  analyzing: 'Распознаём речь и анализируем кадры видео',
   waiting_transcription: 'Ожидание следующего окна Groq — продолжим автоматически',
   rendering: 'Собираем итоговое видео',
   uploading: 'Сохраняем файлы в приватное хранилище',
@@ -104,12 +104,12 @@ function App() {
   const formatDate = value => value ? new Date(value).toLocaleString('ru-RU') : '';
 
   return <main className="shell">
-    <nav className="nav"><a className="brand" href="#"><span className="brand-mark">O</span> ORIANT <span className="muted">/ LABS</span></a><span className="nav-tag"><i/> TEST BRANCH · EDITOR V2</span></nav>
+    <nav className="nav"><a className="brand" href="#"><span className="brand-mark">O</span> ORIANT <span className="muted">/ LABS</span></a><span className="nav-tag"><i/> TEST BRANCH · EDITOR V3</span></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты.<br/><em>Без ручного монтажа.</em></h1>
-      <p className="lead">Тестовый монтажёр v2: в первую очередь сохраняет живые диалоги, вопросы и реакции собеседников. Игровые события тоже остаются — с предысторией до момента и коротким продолжением после него, чтобы не обрезать саму смерть или развязку.</p>
-      <div className="stats"><div><b>20–30%</b><small>ДЛИТЕЛЬНОСТЬ ИТОГА</small></div><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
+      <p className="lead">Монтажёр v3 анализирует речь и кадры самого видео. Диалоги, вопросы и реакции получают высокий приоритет, а смерти, бои, победы и другие игровые события ищутся по изображению и сохраняются вместе с контекстом до и после события.</p>
+      <div className="stats"><div><b>ОТ 25%</b><small>ДЛИТЕЛЬНОСТЬ ИТОГА</small></div><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
     </section>
     <section className="panel">
       <div className="panel-head"><div><span className="step">01</span><h2>Новый проект</h2></div><span className="private">● PRIVATE PROCESSING</span></div>
@@ -117,7 +117,7 @@ function App() {
         <label htmlFor="vod">ССЫЛКА НА TWITCH VOD</label>
         <div className="urlbox"><span className="twitch">▣</span><input id="vod" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://www.twitch.tv/videos/..." required/><span className="paste">VOD URL</span></div>
         <div className="options">
-          <div className="option"><label>ДЛИТЕЛЬНОСТЬ ГОТОВОГО ВИДЕО</label><div className="range-line"><input type="range" min="20" max="30" value={target} onChange={e=>setTarget(+e.target.value)}/><strong>{target}%</strong></div><small>От исходного стрима</small></div>
+          <div className="option"><label>ДЛИТЕЛЬНОСТЬ ГОТОВОГО ВИДЕО</label><div className="range-line"><input type="range" min="25" max="100" value={target} onChange={e=>setTarget(+e.target.value)}/><strong>{target}%</strong></div><small>Можно выбрать от четверти до всей длины исходника</small></div>
           <div className="option"><label>КАЧЕСТВО</label><select value={quality} onChange={e=>setQuality(e.target.value)}><option>1080p</option><option>720p</option><option>480p</option></select><small>Выходной MP4</small></div>
         </div>
         <button className="submit" disabled={status==='loading'}>{status==='loading'?'СОЗДАЁМ ЗАДАЧУ…':'ПОДГОТОВИТЬ НАРЕЗКУ'} <span>↗</span></button>
