@@ -128,7 +128,7 @@ function App() {
       <div className="history-head"><div><span className="step">02</span><h2>Мои проекты</h2></div><span className="history-count">{activeCount} В РАБОТЕ · {jobs.length} ВСЕГО</span></div>
       {loadingHistory ? <div className="empty">Загружаем сохранённые проекты…</div> : jobs.length === 0 ? <div className="empty">Пока нет проектов. Создай первую нарезку — она появится здесь и останется доступна при следующем посещении.</div> :
         <div className="job-list">{jobs.map(job => <article className="job-card" key={job.id}>
-          <div className="job-top"><div><strong>{job.streamer_name || 'Twitch VOD'}</strong><small>{formatDate(job.created_at)}</small></div><span className={'status-pill '+job.status}>{statusLabels[job.status] || job.status}</span></div>
+          <div className="job-top"><div><strong>{job.stream_title || job.streamer_name || 'Twitch VOD'}</strong><small>{formatDate(job.created_at)}</small></div><span className={'status-pill '+job.status}>{statusLabels[job.status] || job.status}</span></div>
           <div className="job-meta"><span>Цель: {job.target_percent}%</span><span>{job.quality}</span><span>Исходник: {formatDuration(job.source_duration_seconds)}</span><span>Итог: {formatDuration(job.output_duration_seconds)}</span></div>
           {job.status === 'completed' && <p className="job-retention">Исходный стрим хранится 7 дней, готовое видео — 14 дней после завершения нарезки.</p>}
           {job.status === 'completed' && !job.download_url && <p className="job-retention">Срок хранения готового видео истёк — файл удалён из хранилища.</p>}
