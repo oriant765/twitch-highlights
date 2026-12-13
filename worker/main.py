@@ -218,20 +218,35 @@ def select_highlights(transcript, duration: int, target_seconds: int, vision_eve
             )
         })
 
-    # Transcript-detected events get a pre-roll and post-roll so the cause and payoff
-    # are included, rather than starting on the reaction after the event.
+    # Sudden spoken reactions/exclamations get a short, focused clip:
+    # five seconds of lead-in plus enough aftermath to understand the reaction.
+    reaction_pattern = re.compile(
+        r"^(?:вау|ого|ах|ахх|ой|ой\s+нет|боже|жесть|капец|офигеть|"
+        r"ничего\s+себе|да\s+ладно|неет|нет|что|чего|ура|есть|"
+        r"wow|whoa|oh|oh\s+no|what|no|yes|omg|holy|damn|insane|"
+        r"lets\s+go|let's\s+go|no\s+way|"
+        r"[!?.,\s]+)$",
+        re.IGNORECASE
+    )
     for segment in segments:
-        text = str(segment["text"]).lower()
-        if not event_pattern.search(text):
+        text = re.sub(r"^[\W_]+|[\W_]+$", "", str(segment["text"]).lower()).strip()
+        if not event_pattern.search(text) and not reaction_pattern.search(text):
             continue
         anchor = float(segment["start"])
-        start = max(0.0, anchor - 38.0)
-        end = min(float(duration), max(anchor + 30.0, start + 65.0))
+        is_reaction = bool(reaction_pattern.search(text))
+        pre_roll = 5.0 if is_reaction else 38.0
+        post_roll = 14.0 if is_reaction else 30.0
+        start = max(0.0, anchor - pre_roll)
+        end = min(float(duration), max(anchor + post_roll, start + (19.0 if is_reaction else 65.0)))
         score, density, markers, questions, turns, events, visual = metrics(start, end)
-        score += 12.0 + min(events, 4) * 2.5
+        score += (24.0 if is_reaction else 12.0) + min(events, 4) * 2.5
         candidates.append({
             "start": start, "end": end, "score": round(score, 3),
-            "reason": f"spoken event with setup and aftermath; {len(visual)} visual cues"
+            "reason": (
+                f"short spoken reaction with 5s lead-in and aftermath; {len(visual)} visual cues"
+                if is_reaction else
+                f"spoken event with setup and aftermath; {len(visual)} visual cues"
+            )
         })
 
     # Vision-only moments are also candidates: deaths, combat, victory, falls,
