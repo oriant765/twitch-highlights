@@ -363,36 +363,49 @@ def keep_worker_awake(stop_event: threading.Event):
 
 def calculate_auto_target_percent(duration: int, transcript, vision_events) -> int:
     """
-    Choose the final montage length from 30% to 90% after speech and video analysis.
-    More distinct, confident, high-interest events and sustained dialogue allow a
-    longer cut; sparse/uncertain material stays close to the 30% floor.
+    Conservative content-based duration estimate.
+    Only distinct, high-confidence, high-interest visual events increase the
+    target materially. Raw model event count is deliberately not trusted.
     """
     hours = max(0.25, float(duration) / 3600.0)
+
+    # Count at most one event per 90-second span, and require strong evidence.
     strong_events = []
     for event in (vision_events or []):
         try:
             interest = max(0, min(10, int(event.get("interest", 0))))
             confidence = max(0.0, min(1.0, float(event.get("confidence", 0))))
-            if interest >= 6 and confidence >= 0.45:
-                strong_events.append((interest, confidence))
+            timestamp = float(event.get("timestamp", -1))
+            if interest >= 8 and confidence >= 0.75 and timestamp >= 0:
+                strong_events.append((timestamp, interest, confidence))
         except (TypeError, ValueError):
             continue
 
-    # About five distinct strong visual moments per hour reaches the upper bound.
-    event_rate = len(strong_events) / hours
-    event_boost = min(60.0, event_rate * 12.0)
+    strong_events.sort(key=lambda item: item[0])
+    distinct_events = []
+    for event in strong_events:
+        if not distinct_events or event[0] - distinct_events[-1][0] >= 90:
+            distinct_events.append(event)
+        elif event[1] * event[2] > distinct_events[-1][1] * distinct_events[-1][2]:
+            distinct_events[-1] = event
 
-    # Active, conversational streams get a modest boost even when visual events
-    # are subtle; silence or sparse transcripts do not inflate the target.
-    words = sum(len(str(segment.get("text", "").split())) for segment in transcript or [])
+    event_rate = len(distinct_events) / hours
+    avg_quality = (
+        sum((interest / 10.0) * confidence for _, interest, confidence in distinct_events)
+        / len(distinct_events)
+        if distinct_events else 0.0
+    )
+
+    # Ordinary speech volume alone is not a highlight. It adds only a small
+    # amount when there is already strong visual evidence.
+    words = sum(len(str(segment.get("text", "")).split()) for segment in transcript or [])
     words_per_minute = words / max(1.0, float(duration) / 60.0)
-    dialogue_boost = min(15.0, max(0.0, (words_per_minute - 8.0) * 0.35))
+    dialogue_boost = min(5.0, max(0.0, (words_per_minute - 35.0) * 0.08))
+    event_boost = min(50.0, event_rate * 3.2) * avg_quality
 
-    # Weight event quality so low-confidence detections cannot inflate duration.
-    if strong_events:
-        quality = sum((interest / 10.0) * confidence for interest, confidence in strong_events) / len(strong_events)
-        event_boost *= 0.65 + 0.35 * quality
-    target = int(round(30.0 + event_boost + dialogue_boost))
+    # 30% is the guaranteed floor. 90% is reserved for unusually event-dense,
+    # consistently strong streams; a noisy Gemini response cannot saturate it.
+    target = int(round(30.0 + event_boost + (dialogue_boost if distinct_events else 0.0)))
     return max(30, min(90, target))
 
 
