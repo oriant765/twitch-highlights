@@ -242,8 +242,11 @@ def select_highlights(transcript, duration: int, target_seconds: int, vision_eve
         if not event.get("event_detected") and (interest < 7 or confidence < 0.45):
             continue
         anchor = max(0.0, min(float(duration), float(event.get("timestamp", 0))))
-        start = max(0.0, anchor - 38.0)
-        end = min(float(duration), anchor + 32.0)
+        start = max(0.0, float(event.get("start", anchor - 38.0)))
+        end = min(float(duration), float(event.get("end", anchor + 32.0)))
+        if end <= start:
+            start = max(0.0, anchor - 38.0)
+            end = min(float(duration), anchor + 32.0)
         if end - start < 35:
             start = max(0.0, end - 65.0)
         score, density, markers, questions, turns, events, visual = metrics(start, end)
