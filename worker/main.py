@@ -123,7 +123,7 @@ def get_streamer_name(url: str):
     try:
         raw = run(["yt-dlp", "--no-playlist", "--no-warnings", "--dump-single-json", "--skip-download", url])
         info = json.loads(raw)
-        name = info.get("channel") or info.get("uploader") or info.get("creator")
+        name = info.get("uploader") or info.get("channel") or info.get("creator")
         return str(name).strip() if name else None
     except Exception as exc:
         logger.warning("Could not resolve Twitch streamer name: %s", exc)
@@ -701,6 +701,18 @@ def list_jobs(x_worker_secret: str = Header(default=""),
                    ORDER BY created_at DESC LIMIT 100""",
                 (owner_hash,)
             ).fetchall()
+            refreshed_rows = []
+            for row in rows:
+                if not row[11]:
+                    streamer_name = get_streamer_name(row[1])
+                    if streamer_name:
+                        conn.execute(
+                            "UPDATE twitch_highlights.jobs SET streamer_name = %s WHERE id = %s",
+                            (streamer_name, row[0])
+                        )
+                        row = row[:11] + (streamer_name,) + row[12:]
+                refreshed_rows.append(row)
+            rows = refreshed_rows
         return {"jobs": [{
             "id": str(row[0]), "vod_url": row[1], "status": row[2],
             "target_percent": row[3], "quality": row[4],
