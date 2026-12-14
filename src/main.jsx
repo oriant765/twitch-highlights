@@ -175,7 +175,7 @@ function App() {
   const formatDate = value => value ? new Date(value).toLocaleString('ru-RU') : '';
 
   return <main className="shell">
-    <nav className="nav"><a className="brand" href="#"><span className="brand-mark">O</span> ORIANT <span className="muted">/ LABS</span></a><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div></nav>
+    <nav className="nav"><a className="brand" href="#"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /> ORIANT <span className="muted">/ LABS</span></a><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты.<br/><em>Без ручного монтажа.</em></h1>
