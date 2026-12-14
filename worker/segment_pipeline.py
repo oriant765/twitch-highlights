@@ -142,10 +142,48 @@ Only include confidence >= 0.55. No boundary within the first or last 8 seconds.
 
 
 def choose_segments(duration: int, candidates):
-    # Dynamic programming chooses a full-coverage sequence with 4–6 minute
-    # segments, strongly preferring high-confidence semantic edit points.
-    points = [0.0] + [x["time"] for x in candidates] + [float(duration)]
-    by_time = {round(x["time"], 2): x for x in candidates}
+    """Partition the entire timeline into 4–6 minute pieces whenever possible.
+
+    Gemini boundaries are preferred, but evenly spaced fallback boundaries are
+    always added so a long source can never silently become one oversized file.
+    """
+    duration = float(duration)
+    if duration <= 0:
+        raise RuntimeError("Некорректная длительность исходного видео")
+    # A source shorter than four minutes cannot mathematically be split into
+    # 4-minute pieces. Keep it intact as the sole exception.
+    if duration < 240:
+        return [{"start": 0.0, "end": round(duration, 2),
+                 "reason": "Исходное видео короче 4 минут — сохранено целиком.",
+                 "boundary_confidence": 1.0}]
+
+    min_parts = max(1, int((duration + 359.999) // 360))
+    max_parts = max(1, int(duration // 240))
+    preferred_parts = max(min_parts, min(max_parts, round(duration / 300)))
+    fallback_points = {
+        round(duration * index / preferred_parts, 2)
+        for index in range(1, preferred_parts)
+    }
+    by_time = {}
+    for item in candidates:
+        try:
+            t = round(float(item["time"]), 2)
+            if 0 < t < duration:
+                by_time[t] = {
+                    "confidence": max(0.0, min(1.0, float(item.get("confidence", 0)))),
+                    "reason": str(item.get("reason", "Natural transition"))[:300],
+                    "synthetic": False
+                }
+        except (KeyError, TypeError, ValueError):
+            continue
+    for t in fallback_points:
+        by_time.setdefault(t, {
+            "confidence": 0.0,
+            "reason": "Автоматическая граница: рядом не найден безопасный переход.",
+            "synthetic": True
+        })
+
+    points = [0.0] + sorted(by_time) + [duration]
     n = len(points)
     best = [None] * n
     best[0] = (0.0, [])
@@ -153,35 +191,54 @@ def choose_segments(duration: int, candidates):
         if best[i] is None:
             continue
         score, path = best[i]
+        # Bound the scan to the maximum allowed segment duration.
         for j in range(i + 1, n):
             length = points[j] - points[i]
             if length > 360:
                 break
-            if length < 240 and j != n - 1:
+            if length < 240:
                 continue
-            if j == n - 1 and length < 180:
-                continue
-            boundary = by_time.get(round(points[j], 2))
-            quality = (boundary["confidence"] * 30 if boundary else 0) if j != n - 1 else 0
-            length_penalty = abs(length - 300) / 18
-            short_tail_penalty = 45 if j == n - 1 and length < 240 else 0
-            new_score = score + quality - length_penalty - short_tail_penalty
+            boundary = by_time.get(points[j])
+            quality = (boundary["confidence"] * 40 if boundary else 0.0) if j != n - 1 else 0.0
+            length_penalty = abs(length - 300) / 30
+            synthetic_penalty = 2.0 if boundary and boundary.get("synthetic") else 0.0
+            new_score = score + quality - length_penalty - synthetic_penalty
             if best[j] is None or new_score > best[j][0]:
                 best[j] = (new_score, path + [j])
+
     if best[-1] is None:
-        # If the montage is too short or Gemini found too few natural transitions,
-        # prefer a longer complete segment over cutting through an event.
-        return [{"start": 0.0, "end": float(duration), "reason": "No safe 4–6 minute boundary sequence; kept the complete video intact."}]
+        # Guaranteed full-coverage fallback: equal-sized pieces within [240, 360].
+        count = preferred_parts
+        edges = [round(duration * i / count, 2) for i in range(count + 1)]
+        return [{
+            "start": edges[i], "end": edges[i + 1],
+            "reason": "Равномерное деление для соблюдения диапазона 4–6 минут.",
+            "boundary_confidence": 0.0
+        } for i in range(count)]
+
     indexes = [0] + best[-1][1]
     result = []
     for a, b in zip(indexes, indexes[1:]):
-        end = points[b]
-        boundary = by_time.get(round(end, 2))
+        boundary = by_time.get(points[b])
         result.append({
-            "start": round(points[a], 2), "end": round(end, 2),
-            "reason": boundary["reason"] if boundary else "End of source video",
+            "start": round(points[a], 2), "end": round(points[b], 2),
+            "reason": boundary["reason"] if boundary else "Конец исходного видео",
             "boundary_confidence": boundary["confidence"] if boundary else 1.0
         })
+    # Defensive invariant: no holes, overlaps, or out-of-range segment lengths.
+    if (abs(result[0]["start"]) > 0.02 or
+        abs(result[-1]["end"] - duration) > 0.02 or
+        any(abs(result[i]["end"] - result[i + 1]["start"]) > 0.02
+            for i in range(len(result) - 1)) or
+        any(not 240 <= item["end"] - item["start"] <= 360
+            for item in result)):
+        count = preferred_parts
+        edges = [round(duration * i / count, 2) for i in range(count + 1)]
+        result = [{
+            "start": edges[i], "end": edges[i + 1],
+            "reason": "Равномерное деление для соблюдения диапазона 4–6 минут.",
+            "boundary_confidence": 0.0
+        } for i in range(count)]
     return result
 
 
@@ -196,7 +253,7 @@ def create_segments(source: Path, duration: int, folder: Path):
             "-ss", str(segment["start"]), "-i", str(source),
             "-t", str(segment["end"] - segment["start"]),
             "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
-            "-crf", "22", "-c:a", "aac", "-b:a", "160k",
+            "-crf", "18", "-c:a", "aac", "-b:a", "160k",
             "-movflags", "+faststart", str(output)
         ])
         outputs.append({"path": output, **segment, "duration_seconds": round(segment["end"] - segment["start"], 2)})
