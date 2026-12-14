@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -700,6 +701,14 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
         heartbeat.join(timeout=6)
 
 
+def make_segment_zip_url(segment_job_id: str) -> str:
+    expires = int(time.time()) + 7200
+    payload = f"{segment_job_id}:zip:{expires}"
+    signature = hmac.new(WORKER_API_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "twitch-highlights-worker-production.up.railway.app")
+    return f"https://{domain}/segment-zip/{segment_job_id}?expires={expires}&sig={signature}"
+
+
 def make_segment_download_url(segment_job_id: str, index: int) -> str:
     expires = int(time.time()) + 7200
     payload = f"{segment_job_id}:{index}:{expires}"
@@ -942,8 +951,45 @@ def list_segment_jobs(x_worker_secret: str = Header(default="")):
             for item in (r[3] or [])
         ],
         "error": r[4], "created_at": r[5].isoformat(), "updated_at": r[6].isoformat(),
-        "stream_title": r[7]
+        "stream_title": r[7],
+        "zip_download_url": make_segment_zip_url(str(r[0])) if r[2] == "completed" and r[3] else None
     } for r in rows]}
+
+
+@app.get("/segment-zip/{segment_job_id}")
+def download_segment_zip(segment_job_id: str, expires: int, sig: str):
+    now = int(time.time())
+    payload = f"{segment_job_id}:zip:{expires}"
+    expected = hmac.new(WORKER_API_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    if expires < now or expires > now + 7200 or not hmac.compare_digest(expected, sig):
+        raise HTTPException(status_code=403, detail="Invalid or expired download link")
+    with db() as conn:
+        row = conn.execute(
+            "SELECT segments FROM twitch_highlights.segment_jobs WHERE id=%s AND status='completed'",
+            (segment_job_id,)
+        ).fetchone()
+    if not row or not row[0]:
+        raise HTTPException(status_code=404, detail="Segments not found")
+    temp_dir = tempfile.mkdtemp(prefix="oriant-segment-zip-")
+    archive_path = os.path.join(temp_dir, f"oriant-segments-{segment_job_id[:8]}.zip")
+    try:
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as archive:
+            for item in sorted(row[0], key=lambda x: int(x.get("index", 0))):
+                index = int(item.get("index", 0))
+                if not index or not item.get("storage_uri"):
+                    raise RuntimeError("В списке сегментов обнаружена неполная запись")
+                local_path = os.path.join(temp_dir, f"segment-{index:03d}.mp4")
+                download_from_hf(item["storage_uri"], Path(local_path))
+                archive.write(local_path, arcname=f"segment-{index:03d}.mp4")
+        return FileResponse(
+            archive_path, media_type="application/zip",
+            filename=f"oriant-segments-{segment_job_id[:8]}.zip",
+            background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True)
+        )
+    except Exception as exc:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        logger.exception("Could not assemble segment ZIP for %s", segment_job_id)
+        raise HTTPException(status_code=502, detail=f"Не удалось собрать ZIP-архив: {str(exc)[:300]}")
 
 
 @app.get("/segment-download/{segment_job_id}/{index}")
