@@ -29,6 +29,11 @@ function App() {
   const [message, setMessage] = useState('');
   const [jobs, setJobs] = useState([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
+  const [activeTab, setActiveTab] = useState('new');
+  const [segmentJobs, setSegmentJobs] = useState([]);
+  const [selectedSourceJobId, setSelectedSourceJobId] = useState('');
+  const [segmentLoading, setSegmentLoading] = useState(false);
+  const [segmentMessage, setSegmentMessage] = useState('');
   const clientKey = useMemo(() => getClientKey(), []);
 
   async function loadJobs() {
@@ -98,18 +103,65 @@ function App() {
     }
   }
 
+
+  async function loadSegmentJobs() {
+    const res = await fetch('/api/segments', { headers: { 'x-client-key': clientKey } });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Не удалось загрузить сегменты');
+    setSegmentJobs(data.segment_jobs || []);
+  }
+
+  useEffect(() => { loadSegmentJobs().catch(() => {}); }, [clientKey]);
+
+  const hasSegmentJobs = segmentJobs.some(j => ['queued', 'analyzing', 'rendering', 'uploading'].includes(j.status));
+  useEffect(() => {
+    if (!hasSegmentJobs) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await fetch('/api/segments', { headers: { 'x-client-key': clientKey } });
+        const data = await res.json();
+        if (res.ok && active) setSegmentJobs(data.segment_jobs || []);
+      } catch {}
+    };
+    const timer = setInterval(poll, 12000);
+    return () => { active = false; clearInterval(timer); };
+  }, [hasSegmentJobs, clientKey]);
+
+  async function submitSegmentation(e) {
+    e.preventDefault();
+    setSegmentLoading(true);
+    setSegmentMessage('');
+    try {
+      const res = await fetch('/api/segments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-key': clientKey },
+        body: JSON.stringify({ source_job_id: selectedSourceJobId })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || data.error || 'Не удалось запустить нарезку');
+      setSegmentMessage('Задача создана. Gemini ищет естественные переходы между моментами.');
+      await loadSegmentJobs();
+    } catch (err) {
+      setSegmentMessage(err.message || 'Сервис временно недоступен.');
+    } finally {
+      setSegmentLoading(false);
+    }
+  }
+
   const activeCount = jobs.filter(j => !['completed', 'failed'].includes(j.status)).length;
   const formatDuration = value => value ? Math.round(value / 60) + ' мин.' : '—';
   const formatDate = value => value ? new Date(value).toLocaleString('ru-RU') : '';
 
   return <main className="shell">
-    <nav className="nav"><a className="brand" href="#"><span className="brand-mark">O</span> ORIANT <span className="muted">/ LABS</span></a></nav>
+    <nav className="nav"><a className="brand" href="#"><span className="brand-mark">O</span> ORIANT <span className="muted">/ LABS</span></a><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты.<br/><em>Без ручного монтажа.</em></h1>
       <p className="lead">Монтажёр v3 анализирует речь и кадры самого видео. Диалоги, вопросы и реакции получают высокий приоритет, а смерти, бои, победы и другие игровые события ищутся по изображению и сохраняются вместе с контекстом до и после события.</p>
       <div className="stats"><div><b>30–90%</b><small>АВТОДЛИТЕЛЬНОСТЬ</small></div><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
     </section>
+    {activeTab === 'new' && (
     <section className="panel">
       <div className="panel-head"><div><span className="step">01</span><h2>Новый проект</h2></div><span className="private">● PRIVATE PROCESSING</span></div>
       <form onSubmit={submit}>
@@ -124,7 +176,30 @@ function App() {
       </form>
       <p className="disclaimer">Закрытие сайта или браузера не останавливает задачу: её выполняет Railway worker. Продолжительность зависит от размера VOD и доступных ресурсов сервера. Обрабатывай только видео, на использование которых у тебя есть права. Поддерживаются публично доступные Twitch VOD.</p>
     </section>
-    <section className="history">
+    )}
+    {activeTab === 'segments' && <section className="panel segment-panel">
+      <div className="panel-head"><div><span className="step">02</span><h2>Нарезка сегментов</h2></div><span className="private">● SMART CUTS</span></div>
+      <p className="lead segment-lead">Выбери готовое видео лучших моментов. Gemini найдёт завершения событий и переходы к следующим моментам, чтобы не разрезать диалоги, реакции и действия посередине.</p>
+      <form onSubmit={submitSegmentation}>
+        <label htmlFor="source-job">ГОТОВОЕ ВИДЕО</label>
+        <select id="source-job" className="source-select" value={selectedSourceJobId} onChange={e=>setSelectedSourceJobId(e.target.value)} required>
+          <option value="">Выбери готовый проект…</option>
+          {jobs.filter(j=>j.status==='completed' && j.download_url).map(job=><option key={job.id} value={job.id}>{job.stream_title || job.streamer_name || 'Twitch VOD'} · {formatDuration(job.output_duration_seconds)}</option>)}
+        </select>
+        <div className="segment-spec"><strong>4–6 минут на сегмент</strong><span>Длительность подбирается автоматически. Если безопасной точки рядом нет, система предпочитает сохранить момент целиком, а не резать его посередине.</span></div>
+        <button className="submit" disabled={segmentLoading || !selectedSourceJobId}>{segmentLoading?'ЗАПУСКАЕМ…':'НАЙТИ ПЕРЕХОДЫ И НАРЕЗАТЬ'} <span>↗</span></button>
+        {segmentMessage && <div className="notice processing"><strong>{segmentMessage}</strong></div>}
+      </form>
+      <div className="segment-history">
+        <div className="history-head"><div><span className="step">02A</span><h2>Результаты сегментации</h2></div></div>
+        {segmentJobs.length===0 ? <div className="empty">Здесь появятся нарезанные сегменты.</div> : <div className="job-list">{segmentJobs.map(task=><article className="job-card" key={task.id}>
+          <div className="job-top"><div><strong>{task.stream_title || 'Готовое видео'}</strong><small>{formatDate(task.created_at)}</small></div><span className={'status-pill '+task.status}>{task.status==='completed'?'Готово':task.status==='failed'?'Ошибка':task.status==='queued'?'В очереди':'Анализ переходов'}</span></div>
+          {task.error && <p className="job-error">{task.error}</p>}
+          {task.status==='completed' && <div className="segment-results">{(task.segments||[]).map(segment=><div className="segment-result" key={segment.index}><div><strong>Сегмент {segment.index}</strong><small>{formatDuration(segment.duration_seconds)} · {Math.floor(segment.start_seconds/60)}:{String(Math.floor(segment.start_seconds%60)).padStart(2,'0')} — {Math.floor(segment.end_seconds/60)}:{String(Math.floor(segment.end_seconds%60)).padStart(2,'0')}</small><p>{segment.reason}</p></div><a className="download-link" href={segment.download_url}>СКАЧАТЬ ↗</a></div>)}</div>}
+        </article>)}</div>}
+      </div>
+    </section>}
+    {activeTab === 'projects' && <section className="history">
       <div className="history-head"><div><span className="step">02</span><h2>Мои проекты</h2></div><span className="history-count">{activeCount} В РАБОТЕ · {jobs.length} ВСЕГО</span></div>
       {loadingHistory ? <div className="empty">Загружаем сохранённые проекты…</div> : jobs.length === 0 ? <div className="empty">Пока нет проектов. Создай первую нарезку — она появится здесь и останется доступна при следующем посещении.</div> :
         <div className="job-list">{jobs.map(job => <article className="job-card" key={job.id}>
@@ -136,7 +211,7 @@ function App() {
           {job.error && <p className="job-error">{job.error}</p>}
           {job.status === 'completed' && job.download_url && <div className="result-actions"><video controls preload="none" src={job.download_url}/><a className="download-link" href={job.download_url}>СКАЧАТЬ ГОТОВОЕ ВИДЕО ↗</a></div>}
         </article>)}</div>}
-    </section>
+    </section>}
     <footer><span>© 2026 ORIANT</span><span>VIDEO AUTOMATION SYSTEM <i/></span></footer>
   </main>;
 }
