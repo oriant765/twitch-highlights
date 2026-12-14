@@ -1,0 +1,39 @@
+export default async function handler(req, res) {
+  const worker = process.env.SEGMENTS_WORKER_API_URL;
+  const secret = process.env.WORKER_API_SECRET;
+  const clientKey = req.headers['x-client-key'];
+
+  if (!worker || !secret) {
+    return res.status(503).json({ error: 'Сервис нарезки сегментов ещё не настроен.' });
+  }
+  if (typeof clientKey !== 'string' || !/^[0-9a-f-]{36}$/i.test(clientKey)) {
+    return res.status(401).json({ error: 'Не найден ключ доступа. Обновите страницу.' });
+  }
+
+  const headers = { 'x-worker-secret': secret, 'x-client-key': clientKey };
+  try {
+    if (req.method === 'GET') {
+      const upstream = await fetch(new URL('/segment-jobs', worker), { headers });
+      const data = await upstream.json().catch(() => ({}));
+      return res.status(upstream.status).json(data);
+    }
+    if (req.method === 'POST') {
+      const { source_job_id } = req.body || {};
+      if (typeof source_job_id !== 'string' || !/^[0-9a-f-]{36}$/i.test(source_job_id)) {
+        return res.status(400).json({ error: 'Выбери готовый проект.' });
+      }
+      const upstream = await fetch(new URL('/segment-jobs', worker), {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ source_job_id })
+      });
+      const data = await upstream.json().catch(() => ({}));
+      return res.status(upstream.status).json(data);
+    }
+    res.setHeader('Allow', 'GET, POST');
+    return res.status(405).json({ error: 'Method not allowed' });
+  } catch (error) {
+    console.error('Segments worker request failed:', error);
+    return res.status(502).json({ error: 'Сервис нарезки сегментов временно недоступен.' });
+  }
+}
