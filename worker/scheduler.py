@@ -26,12 +26,13 @@ def delete_bucket_paths(paths):
 
 
 def cleanup_expired():
-    """Delete source/intermediate files after 7 days and final videos after 14 days."""
+    """Delete source/intermediate files after 1 day; keep final videos and segments for 14 days."""
     if not HF_TOKEN:
         raise RuntimeError("HF_TOKEN is required for storage retention cleanup")
 
     deleted_sources = 0
     deleted_outputs = 0
+    deleted_segments = 0
     with psycopg.connect(DATABASE_URL, connect_timeout=10) as conn:
         conn.execute("""ALTER TABLE twitch_highlights.jobs
             ADD COLUMN IF NOT EXISTS streamer_name text,
@@ -45,7 +46,7 @@ def cleanup_expired():
                WHERE status = 'completed'
                  AND source_storage_uri IS NOT NULL
                  AND source_deleted_at IS NULL
-                 AND COALESCE(completed_at, updated_at) <= now() - interval '7 days'
+                 AND COALESCE(completed_at, updated_at) <= now() - interval '1 day'
                ORDER BY COALESCE(completed_at, updated_at)
                LIMIT 50"""
         ).fetchall()
@@ -83,6 +84,44 @@ def cleanup_expired():
             )
             deleted_sources += 1
 
+        # Segment files have their own 14-day lifetime, independent of source cleanup.
+        # Create the table defensively so the scheduler can run before the segment
+        # worker has initialized its schema on a fresh environment.
+        conn.execute("""CREATE TABLE IF NOT EXISTS twitch_highlights.segment_jobs (
+            id uuid PRIMARY KEY,
+            source_job_id uuid NOT NULL REFERENCES twitch_highlights.jobs(id) ON DELETE CASCADE,
+            status text NOT NULL DEFAULT 'queued',
+            segments jsonb NOT NULL DEFAULT '[]'::jsonb,
+            error_message text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        )""")
+        segment_jobs = conn.execute(
+            """SELECT id, segments FROM twitch_highlights.segment_jobs
+               WHERE status = 'completed'
+                 AND updated_at <= now() - interval '14 days'
+               ORDER BY updated_at
+               LIMIT 50"""
+        ).fetchall()
+
+        deleted_segments = 0
+        for segment_job_id, segments in segment_jobs:
+            paths = []
+            for segment in (segments or []):
+                uri = segment.get("storage_uri") if isinstance(segment, dict) else None
+                if uri:
+                    paths.append(bucket_path(uri))
+            delete_bucket_paths(paths)
+            conn.execute(
+                """UPDATE twitch_highlights.segment_jobs
+                   SET status = 'expired', segments = '[]'::jsonb,
+                       error_message = 'Срок хранения сегментов истёк (14 дней).',
+                       updated_at = now()
+                   WHERE id = %s""",
+                (segment_job_id,)
+            )
+            deleted_segments += 1
+
         output_jobs = conn.execute(
             """SELECT id, output_storage_uri FROM twitch_highlights.jobs
                WHERE status = 'completed'
@@ -108,8 +147,8 @@ def cleanup_expired():
             )
             deleted_outputs += 1
 
-    print(f"Retention cleanup: source folders removed={deleted_sources}, final videos removed={deleted_outputs}")
-    return deleted_sources, deleted_outputs
+    print(f"Retention cleanup: source/intermediate folders removed={deleted_sources}, final videos removed={deleted_outputs}, segment jobs expired={deleted_segments}")
+    return deleted_sources, deleted_outputs, deleted_segments
 
 
 def main():
