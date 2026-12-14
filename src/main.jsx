@@ -178,9 +178,9 @@ function App() {
     <nav className="nav"><a className="brand" href="#"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /> ORIANT <span className="muted">/ LABS</span></a><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
-      <h1>Лучшие моменты.<br/><em>Без ручного монтажа.</em></h1>
-      <p className="lead">Монтажёр v3 анализирует речь и кадры самого видео. Диалоги, вопросы и реакции получают высокий приоритет, а смерти, бои, победы и другие игровые события ищутся по изображению и сохраняются вместе с контекстом до и после события.</p>
-      <div className="stats"><div><b>30–90%</b><small>АВТОДЛИТЕЛЬНОСТЬ</small></div><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
+      <h1>Лучшие моменты.</h1>
+      <p className="lead">Монтажёр анализирует речь и кадры, чтобы находить диалоги, реакции и игровые события.</p>
+      <div className="stats"><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
     </section>
     {activeTab === 'new' && (
     <section className="panel">
@@ -189,18 +189,18 @@ function App() {
         <label htmlFor="vod">ССЫЛКА НА TWITCH VOD</label>
         <div className="urlbox"><span className="twitch">▣</span><input id="vod" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://www.twitch.tv/videos/..." required/><span className="paste">VOD URL</span></div>
         <div className="options">
-          <div className="option duration-fixed"><label>ДЛИТЕЛЬНОСТЬ ГОТОВОГО ВИДЕО</label><div className="fixed-duration"><strong>30–90% · АВТО</strong><span>Система сама рассчитает длину по количеству и качеству интересных моментов</span></div><small>От 30% до 90% исходного VOD. Чем больше сильных моментов и содержательного диалога, тем длиннее итоговая нарезка.</small></div>
+          <div className="option duration-fixed"><label>ДЛИТЕЛЬНОСТЬ ГОТОВОГО ВИДЕО</label><div className="fixed-duration"><span>Система сама рассчитает длину по количеству и качеству интересных моментов</span></div><small>От 30% до 90% исходного VOD. Чем больше сильных моментов и содержательного диалога, тем длиннее итоговая нарезка.</small></div>
           <div className="option"><label>КАЧЕСТВО</label><select value={quality} onChange={e=>setQuality(e.target.value)}><option>1080p</option><option>720p</option><option>480p</option></select><small>Выходной MP4</small></div>
         </div>
         <button className="submit" disabled={status==='loading'}>{status==='loading'?'СОЗДАЁМ ЗАДАЧУ…':'ПОДГОТОВИТЬ НАРЕЗКУ'} <span>↗</span></button>
         {message && <div className={'notice '+(status==='error'?'error':'processing')}><strong>{message}</strong></div>}
       </form>
-      <p className="disclaimer">Закрытие сайта или браузера не останавливает задачу: её выполняет Railway worker. Продолжительность зависит от размера VOD и доступных ресурсов сервера. Обрабатывай только видео, на использование которых у тебя есть права. Поддерживаются публично доступные Twitch VOD.</p>
+      <p className="disclaimer">Закрытие сайта или браузера не останавливает задачу: её выполняет worker. Продолжительность зависит от размера VOD и доступных ресурсов сервера.</p>
     </section>
     )}
     {activeTab === 'segments' && <section className="panel segment-panel">
       <div className="panel-head"><div><span className="step">02</span><h2>Нарезка сегментов</h2></div><span className="private">● SMART CUTS</span></div>
-      <p className="lead segment-lead">Выбери готовое видео лучших моментов. Gemini найдёт завершения событий и переходы к следующим моментам, чтобы не разрезать диалоги, реакции и действия посередине.</p>
+      <p className="lead segment-lead">Выбери готовое видео лучших моментов. Модель найдёт завершения событий и переходы к следующим моментам, чтобы не разрезать диалоги, реакции и действия посередине.</p>
       <form onSubmit={submitSegmentation}>
         <label htmlFor="source-job">ГОТОВОЕ ВИДЕО</label>
         <select id="source-job" className="source-select" value={selectedSourceJobId} onChange={e=>setSelectedSourceJobId(e.target.value)} required>
