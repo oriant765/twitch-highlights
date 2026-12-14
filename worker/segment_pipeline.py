@@ -22,6 +22,43 @@ def run(cmd):
         raise RuntimeError((proc.stderr or proc.stdout or "FFmpeg failed")[-3000:])
 
 
+def _detect_media_boundaries(source: Path):
+    """Find visual edit points and meaningful quiet gaps using FFmpeg."""
+    found = []
+    with tempfile.TemporaryDirectory(prefix="oriant-media-boundaries-") as tmp:
+        scene_log = Path(tmp) / "scenes.txt"
+        scene_cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "info", "-i", str(source),
+            "-vf", "fps=2,select='gt(scene,0.28)',metadata=print:file=" + str(scene_log),
+            "-an", "-f", "null", "-"
+        ]
+        subprocess.run(scene_cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if scene_log.exists():
+            import re
+            content = scene_log.read_text(errors="ignore")
+            for match in re.finditer(r"pts_time:([0-9.]+)", content):
+                found.append({
+                    "time": float(match.group(1)), "confidence": 0.72,
+                    "reason": "Обнаружена склейка или заметная смена кадра."
+                })
+        silence = subprocess.run([
+            "ffmpeg", "-hide_banner", "-nostats", "-i", str(source),
+            "-vn", "-af", "silencedetect=noise=-32dB:d=1.4",
+            "-f", "null", "-"
+        ], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        import re
+        starts = [float(x) for x in re.findall(r"silence_start: ([0-9.]+)", silence.stderr)]
+        ends = [float(x) for x in re.findall(r"silence_end: ([0-9.]+)", silence.stderr)]
+        for start, end in zip(starts, ends):
+            quiet_length = end - start
+            if quiet_length >= 1.4:
+                found.append({
+                    "time": (start + end) / 2, "confidence": min(0.9, 0.62 + quiet_length * 0.05),
+                    "reason": "Длинная пауза без речи/звука (" + str(round(quiet_length, 1)) + " с)."
+                })
+    return found
+
+
 def _analyze_boundaries(source: Path, duration: int, folder: Path):
     # Use the same configured Gemini key pool and rotation as highlight detection.
     clients = _configured_clients()
@@ -46,7 +83,7 @@ this section, ideally one or more options around each 4–6 minute interval from
 the beginning of the full montage. Do not invent cuts just to hit an exact time.
 Return JSON only:
 {{"boundaries":[{{"time_seconds":240,"confidence":0.9,"reason":"The previous moment resolves and a new scene begins"}}]}}
-Only include confidence >= 0.55. No boundary within the first or last 8 seconds.
+Only include confidence >= 0.55. No boundary within the first or last 8 seconds. For every candidate state whether it is a visual cut, silence, or semantic transition.
 """
             last_error = None
             result = None
@@ -131,6 +168,12 @@ Only include confidence >= 0.55. No boundary within the first or last 8 seconds.
                         })
                 except (TypeError, ValueError):
                     continue
+    try:
+        media_candidates = _detect_media_boundaries(source)
+        logger.info("Detected %s additional visual-cut/silence candidates", len(media_candidates))
+        candidates.extend(media_candidates)
+    except Exception:
+        logger.warning("FFmpeg visual/silence boundary detection failed; Gemini candidates remain available", exc_info=True)
     candidates.sort(key=lambda x: x["time"])
     deduped = []
     for item in candidates:
