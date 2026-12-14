@@ -78,10 +78,8 @@ def cleanup_expired():
                 "DELETE FROM twitch_highlights.assets WHERE job_id = %s AND asset_type <> 'final_video'",
                 (job_id,)
             )
-            conn.execute(
-                "UPDATE twitch_highlights.transcription_chunks SET storage_uri = NULL WHERE job_id = %s",
-                (job_id,)
-            )
+            # Keep completed transcription rows intact for project history.
+            # storage_uri is NOT NULL; the referenced source audio object is deleted above.
             deleted_sources += 1
 
         # Segment files have their own 14-day lifetime, independent of source cleanup.
