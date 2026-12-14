@@ -290,6 +290,74 @@ def choose_segments(duration: int, candidates):
     return result
 
 
+
+def _describe_segment(path: Path, index: int, clients):
+    """Create a short Russian content summary for one rendered segment."""
+    if not clients:
+        return "Описание недоступно."
+    prompt = """
+Ты анализируешь отдельный видеосегмент из игрового Twitch-стрима.
+Опиши, ЧТО ПРОИСХОДИТ В ЭТОМ ФРАГМЕНТЕ, а не почему его обрезали.
+Укажи игру/ситуацию, основные действия игрока, заметные события и реакции,
+если они действительно видны или слышны. Не выдумывай имена, события и детали.
+Напиши по-русски 1–2 коротких предложения (примерно 15–35 слов).
+Не упоминай монтаж, границы, склейки, тишину или длительность.
+Верни только описание, без заголовка и кавычек.
+"""
+    last_error = None
+    # Rotate the starting key between segments; quota errors fall through to
+    # the remaining configured Gemini keys.
+    start = (index - 1) % len(clients)
+    for offset in range(len(clients)):
+        client = clients[(start + offset) % len(clients)]
+        uploaded = None
+        try:
+            uploaded = client.files.upload(
+                file=path,
+                config=types.UploadFileConfig(
+                    mime_type="video/mp4",
+                    display_name=f"oriant-segment-summary-{index}"
+                )
+            )
+            uploaded = _wait_for_file(client, uploaded)
+            for attempt in range(3):
+                try:
+                    response = client.models.generate_content(
+                        model=MODEL,
+                        contents=[uploaded, prompt],
+                        config=types.GenerateContentConfig(
+                            temperature=0.2, max_output_tokens=180
+                        )
+                    )
+                    description = " ".join((response.text or "").split()).strip()
+                    if description:
+                        return description[:500]
+                    last_error = RuntimeError("Gemini вернул пустое описание")
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if _is_quota_error(exc):
+                        break
+                    if _is_transient_error(exc) and attempt < 2:
+                        time.sleep(8 * (attempt + 1))
+                        continue
+                    break
+        except Exception as exc:
+            last_error = exc
+            if not (_is_quota_error(exc) or _is_transient_error(exc)):
+                logger.warning("Gemini description failed for segment %s: %s", index, exc)
+                break
+        finally:
+            if uploaded is not None:
+                try:
+                    client.files.delete(name=uploaded.name)
+                except Exception:
+                    logger.warning("Failed to delete temporary segment-summary upload", exc_info=True)
+    logger.warning("No Gemini description generated for segment %s: %s", index, last_error)
+    return "Не удалось автоматически описать содержание этого сегмента."
+
+
+
 def create_segments(source: Path, duration: int, folder: Path):
     # Read the actual media duration with sub-second precision instead of the
     # integer duration stored in the jobs table, so the final fraction is kept.
@@ -316,5 +384,10 @@ def create_segments(source: Path, duration: int, folder: Path):
             "-crf", "18", "-c:a", "aac", "-b:a", "160k",
             "-movflags", "+faststart", str(output)
         ])
-        outputs.append({"path": output, **segment, "duration_seconds": round(segment["end"] - segment["start"], 2)})
+        description = _describe_segment(output, index, _configured_clients())
+        outputs.append({
+            "path": output, **segment,
+            "description": description,
+            "duration_seconds": round(segment["end"] - segment["start"], 2)
+        })
     return outputs
