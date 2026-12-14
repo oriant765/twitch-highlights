@@ -207,7 +207,7 @@ function App() {
           <option value="">Выбери готовый проект…</option>
           {jobs.filter(j=>j.status==='completed' && j.download_url).map(job=><option key={job.id} value={job.id}>{job.stream_title || job.streamer_name || 'Twitch VOD'} · {formatDuration(job.output_duration_seconds)}</option>)}
         </select>
-        <div className="segment-spec"><strong>4–6 минут на сегмент</strong><span>Длительность подбирается автоматически. Все сегменты будут длиться 4–6 минут; если Gemini не найдёт безопасную точку, система выберет ближайшую допустимую границу. Всё видео сохранится без пропусков и наложений.</span></div>
+        <div className="segment-spec"><strong>4–6 минут на сегмент</strong><span>Длительность подбирается автоматически. Все сегменты будут длиться 4–6 минут; если модель не найдёт безопасную точку, система выберет ближайшую допустимую границу. Всё видео сохранится без пропусков и наложений.</span></div>
         <button className="submit" disabled={segmentLoading || !selectedSourceJobId}>{segmentLoading?'ЗАПУСКАЕМ…':'НАЙТИ ПЕРЕХОДЫ И НАРЕЗАТЬ'} <span>↗</span></button>
         {segmentMessage && <div className="notice processing"><strong>{segmentMessage}</strong></div>}
       </form>
