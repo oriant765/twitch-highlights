@@ -131,6 +131,7 @@ function App() {
           <div className="job-top"><div><strong>{job.stream_title || job.streamer_name || 'Twitch VOD'}</strong><small>{formatDate(job.created_at)}</small></div><span className={'status-pill '+job.status}>{statusLabels[job.status] || job.status}</span></div>
           <div className="job-meta"><span>Цель: {job.target_percent}%</span><span>{job.quality}</span><span>Исходник: {formatDuration(job.source_duration_seconds)}</span><span>Итог: {formatDuration(job.output_duration_seconds)}</span></div>
           {job.status === 'completed' && !job.download_url && <p className="job-retention">Срок хранения готового видео истёк — файл удалён из хранилища.</p>}
+          {['analyzing', 'waiting_transcription'].includes(job.status) && <div className="processing-counters"><div className="counter-row"><span>GROQ · РАСПОЗНАВАНИЕ РЕЧИ</span><strong>{job.groq_completed_chunks || 0} / {job.groq_total_chunks || 0} фрагментов</strong></div><div className="counter-row"><span>GEMINI · АНАЛИЗ ВИДЕО</span><strong>{job.gemini_completed_segments || 0} / {job.gemini_total_segments || 0} сегментов</strong></div></div>}
           {job.status !== 'completed' && job.status !== 'failed' && <div className="job-progress"><span/></div>}
           {job.error && <p className="job-error">{job.error}</p>}
           {job.status === 'completed' && job.download_url && <div className="result-actions"><video controls preload="none" src={job.download_url}/><a className="download-link" href={job.download_url}>СКАЧАТЬ ГОТОВОЕ ВИДЕО ↗</a></div>}

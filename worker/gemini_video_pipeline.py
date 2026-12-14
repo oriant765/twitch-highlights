@@ -246,11 +246,13 @@ def _configured_clients():
     logger.info("Configured %s Gemini API key(s) for automatic rotation", len(keys))
     return [genai.Client(api_key=key) for key in keys]
 
-def analyze_video(source: Path, duration: int, transcript, folder: Path):
+def analyze_video(source: Path, duration: int, transcript, folder: Path, progress_callback=None):
     clients = _configured_clients()
     events = []
     section_summaries = []
     chunk_count = (int(duration) + CHUNK_SECONDS - 1) // CHUNK_SECONDS
+    if progress_callback:
+        progress_callback(0, chunk_count)
 
     with tempfile.TemporaryDirectory(prefix="gemini-video-") as temp:
         temp_dir = Path(temp)
@@ -296,6 +298,8 @@ def analyze_video(source: Path, duration: int, transcript, folder: Path):
                 "Gemini section %s/%s returned %s candidate events",
                 index + 1, chunk_count, len(chunk_events)
             )
+            if progress_callback:
+                progress_callback(index + 1, chunk_count)
 
     events.sort(key=lambda x: (x["timestamp"], -x["interest"]))
     deduplicated = []
