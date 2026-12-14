@@ -189,7 +189,7 @@ function App() {
         <label htmlFor="vod">ССЫЛКА НА TWITCH VOD</label>
         <div className="urlbox"><span className="twitch">▣</span><input id="vod" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://www.twitch.tv/videos/..." required/><span className="paste">VOD URL</span></div>
         <div className="options">
-          <div className="option duration-fixed"><label>ДЛИТЕЛЬНОСТЬ ГОТОВОГО ВИДЕО</label><div className="fixed-duration"><strong>30–90% · АВТО</strong><span>Система сама рассчитает длину по количеству и качеству интересных моментов</span></div><small>От 30% до 90% исходного VOD. Чем больше сильных моментов и содержательного диалога, тем длиннее итоговая нарезка.</small></div>
+          
           <div className="option"><label>КАЧЕСТВО</label><select value={quality} onChange={e=>setQuality(e.target.value)}><option>1080p</option><option>720p</option><option>480p</option></select><small>Выходной MP4</small></div>
         </div>
         <button className="submit" disabled={status==='loading'}>{status==='loading'?'СОЗДАЁМ ЗАДАЧУ…':'ПОДГОТОВИТЬ НАРЕЗКУ'} <span>↗</span></button>
