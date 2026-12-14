@@ -8,8 +8,8 @@ from pathlib import Path
 
 from google.genai import types
 from gemini_video_pipeline import (
-    _configured_client_for_slot, _is_quota_error, _is_transient_error,
-    _make_video_chunk, _wait_for_file, _parse_response, MODEL,
+    _configured_clients, _is_quota_error, _is_transient_error,
+    _make_video_chunk, _wait_for_file, MODEL,
 )
 
 logger = logging.getLogger("twitch-highlights-segmenter")
@@ -23,8 +23,9 @@ def run(cmd):
 
 
 def _analyze_boundaries(source: Path, duration: int, folder: Path):
-    # Segment boundary analysis is pinned to Gemini API key #4 by design.
-    clients = [_configured_client_for_slot(4)]
+    # Use the same configured Gemini key pool and rotation as highlight detection.
+    clients = _configured_clients()
+    logger.info("Gemini segment analysis configured with %s API key(s)", len(clients))
     candidates = []
     with tempfile.TemporaryDirectory(prefix="oriant-segment-analysis-") as tmp:
         tmpdir = Path(tmp)
@@ -52,6 +53,10 @@ Only include confidence >= 0.55. No boundary within the first or last 8 seconds.
             uploaded = None
             for key_index, client in enumerate(clients, 1):
                 try:
+                    logger.info(
+                        "Gemini segment-boundary chunk %s using API key slot %s/%s",
+                        index + 1, key_index, len(clients)
+                    )
                     uploaded = client.files.upload(
                         file=proxy,
                         config=types.UploadFileConfig(mime_type="video/mp4",
