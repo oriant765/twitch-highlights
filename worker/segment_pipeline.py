@@ -243,8 +243,20 @@ def choose_segments(duration: int, candidates):
 
 
 def create_segments(source: Path, duration: int, folder: Path):
-    candidates = _analyze_boundaries(source, duration, folder)
-    segments = choose_segments(duration, candidates)
+    # Read the actual media duration with sub-second precision instead of the
+    # integer duration stored in the jobs table, so the final fraction is kept.
+    precise = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(source)],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    if precise.returncode:
+        raise RuntimeError((precise.stderr or "Could not read source duration")[-2000:])
+    exact_duration = float(precise.stdout.strip())
+    if exact_duration <= 0:
+        raise RuntimeError("Некорректная длительность исходного видео")
+    candidates = _analyze_boundaries(source, int(exact_duration), folder)
+    segments = choose_segments(exact_duration, candidates)
     outputs = []
     for index, segment in enumerate(segments, 1):
         output = folder / f"segment-{index:03d}.mp4"
