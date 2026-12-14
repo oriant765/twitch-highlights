@@ -100,9 +100,28 @@ Only include confidence >= 0.55. No boundary within the first or last 8 seconds.
                         uploaded = None
             if result is None:
                 raise RuntimeError(f"All Gemini keys failed during boundary analysis: {last_error}")
-            for item in result.get("boundaries", []):
+            # Gemini may return either {"boundaries": [...]} or the
+            # boundaries array itself. Normalize both formats before parsing.
+            if isinstance(result, list):
+                boundary_items = result
+            elif isinstance(result, dict):
+                boundary_items = result.get("boundaries", [])
+            else:
+                boundary_items = []
+
+            if not isinstance(boundary_items, list):
+                logger.warning(
+                    "Gemini returned an unsupported boundary payload type: %s",
+                    type(boundary_items).__name__,
+                )
+                boundary_items = []
+
+            for item in boundary_items:
+                if not isinstance(item, dict):
+                    logger.debug("Skipping malformed Gemini boundary item: %r", item)
+                    continue
                 try:
-                    local = float(item.get("time_seconds", -1))
+                    local = float(item.get("time_seconds", item.get("time", -1)))
                     confidence = float(item.get("confidence", 0))
                     if 8 < local < length - 8 and confidence >= 0.55:
                         candidates.append({
