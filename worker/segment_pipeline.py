@@ -159,6 +159,11 @@ def choose_segments(duration: int, candidates):
 
     min_parts = max(1, int((duration + 359.999) // 360))
     max_parts = max(1, int(duration // 240))
+    if min_parts > max_parts:
+        raise RuntimeError(
+            "Исходное видео длится от 6 до 8 минут: математически невозможно "
+            "разделить его на сегменты по 4–6 минут без нарушения диапазона."
+        )
     preferred_parts = max(min_parts, min(max_parts, round(duration / 300)))
     fallback_points = {
         round(duration * index / preferred_parts, 2)
