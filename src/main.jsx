@@ -34,6 +34,8 @@ function App() {
   const [selectedSourceJobId, setSelectedSourceJobId] = useState('');
   const [segmentLoading, setSegmentLoading] = useState(false);
   const [segmentMessage, setSegmentMessage] = useState('');
+  const [segmentHistoryLoading, setSegmentHistoryLoading] = useState(false);
+  const [segmentHistoryError, setSegmentHistoryError] = useState('');
   const clientKey = useMemo(() => getClientKey(), []);
 
   async function loadJobs() {
@@ -105,28 +107,47 @@ function App() {
 
 
   async function loadSegmentJobs() {
-    const res = await fetch('/api/segments', { headers: { 'x-client-key': clientKey } });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Не удалось загрузить сегменты');
-    setSegmentJobs(data.segment_jobs || []);
+    setSegmentHistoryLoading(true);
+    setSegmentHistoryError('');
+    try {
+      const res = await fetch('/api/segments', { headers: { 'x-client-key': clientKey } });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || data.detail || 'Не удалось загрузить сегменты');
+      if (!Array.isArray(data.segment_jobs)) throw new Error('Сервер вернул некорректный список сегментов');
+      setSegmentJobs(data.segment_jobs);
+    } catch (err) {
+      setSegmentHistoryError(err.message || 'Не удалось загрузить список сегментов');
+      throw err;
+    } finally {
+      setSegmentHistoryLoading(false);
+    }
   }
 
-  useEffect(() => { loadSegmentJobs().catch(() => {}); }, [clientKey]);
+  useEffect(() => {
+    if (activeTab === 'segments') loadSegmentJobs().catch(() => {});
+  }, [activeTab, clientKey]);
 
   const hasSegmentJobs = segmentJobs.some(j => ['queued', 'analyzing', 'rendering', 'uploading'].includes(j.status));
   useEffect(() => {
-    if (!hasSegmentJobs) return;
+    if (activeTab !== 'segments' || !hasSegmentJobs) return;
     let active = true;
     const poll = async () => {
       try {
         const res = await fetch('/api/segments', { headers: { 'x-client-key': clientKey } });
-        const data = await res.json();
-        if (res.ok && active) setSegmentJobs(data.segment_jobs || []);
-      } catch {}
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || data.detail || 'Не удалось обновить список сегментов');
+        if (!Array.isArray(data.segment_jobs)) throw new Error('Сервер вернул некорректный список сегментов');
+        if (active) {
+          setSegmentJobs(data.segment_jobs);
+          setSegmentHistoryError('');
+        }
+      } catch (err) {
+        if (active) setSegmentHistoryError(err.message || 'Не удалось обновить список сегментов');
+      }
     };
     const timer = setInterval(poll, 12000);
     return () => { active = false; clearInterval(timer); };
-  }, [hasSegmentJobs, clientKey]);
+  }, [activeTab, hasSegmentJobs, clientKey]);
 
   async function submitSegmentation(e) {
     e.preventDefault();
@@ -192,7 +213,7 @@ function App() {
       </form>
       <div className="segment-history">
         <div className="history-head"><div><span className="step">02A</span><h2>Результаты сегментации</h2></div></div>
-        {segmentJobs.length===0 ? <div className="empty">Здесь появятся нарезанные сегменты.</div> : <div className="job-list">{segmentJobs.map(task=><article className="job-card" key={task.id}>
+        {segmentHistoryLoading && segmentJobs.length===0 ? <div className="empty">Загружаем список сегментов…</div> : segmentHistoryError && segmentJobs.length===0 ? <div className="empty"><p>{segmentHistoryError}</p><button type="button" className="download-link" onClick={()=>loadSegmentJobs().catch(()=>{})}>ПОВТОРИТЬ ЗАГРУЗКУ ↻</button></div> : segmentJobs.length===0 ? <div className="empty">Здесь появятся нарезанные сегменты.</div> : <div className="job-list">{segmentJobs.map(task=><article className="job-card" key={task.id}>
           <div className="job-top"><div><strong>{task.stream_title || 'Готовое видео'}</strong><small>{formatDate(task.created_at)}</small></div><span className={'status-pill '+task.status}>{task.status==='completed'?'Готово':task.status==='failed'?'Ошибка':task.status==='queued'?'В очереди':'Анализ переходов'}</span></div>
           {task.error && <p className="job-error">{task.error}</p>}
           {task.status==='completed' && <><a className="download-link segment-zip-download" href={task.zip_download_url}>СКАЧАТЬ ВСЕ СЕГМЕНТЫ · ZIP ↗</a><details className="segment-dropdown"><summary>СПИСОК СЕГМЕНТОВ · {(task.segments||[]).length} <span>РАЗВЕРНУТЬ ↓</span></summary><div className="segment-results">{(task.segments||[]).map(segment=><div className="segment-result" key={segment.index}><div><strong>Сегмент {segment.index}</strong><small>{formatDuration(segment.duration_seconds)} · {Math.floor(segment.start_seconds/60)}:{String(Math.floor(segment.start_seconds%60)).padStart(2,'0')} — {Math.floor(segment.end_seconds/60)}:{String(Math.floor(segment.end_seconds%60)).padStart(2,'0')}</small><p>{segment.description || 'Описание не было создано для этого сегмента.'}</p></div><a className="download-link" href={segment.download_url}>СКАЧАТЬ ↗</a></div>)}</div></details></>}
