@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse, urlencode
 
@@ -199,6 +200,78 @@ def auth_github_callback(
     except Exception as exc:
         logger.exception("GitHub OAuth callback failed")
         raise HTTPException(status_code=502, detail=f"GitHub sign-in failed: {str(exc)[:250]}")
+
+
+class RedeemTokenRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=160)
+
+
+@app.post("/credits/redeem")
+def redeem_highlights_token(
+    payload: RedeemTokenRequest,
+    oriant_session: str = Cookie(default=""),
+    x_worker_secret: str = Header(default="")
+):
+    require_secret(x_worker_secret)
+    user = get_session_user(oriant_session)
+    if not user:
+        raise HTTPException(status_code=401, detail="Войди в аккаунт, чтобы активировать токен.")
+    token_hash = hashlib.sha256(payload.token.strip().encode()).hexdigest()
+    with db() as conn:
+        token_row = conn.execute(
+            """SELECT id, credits_highlights, credits_segments, expires_at, redeemed_at
+               FROM twitch_highlights.redeem_tokens
+               WHERE token_hash = %s
+               FOR UPDATE""",
+            (token_hash,)
+        ).fetchone()
+        if not token_row:
+            raise HTTPException(status_code=404, detail="Токен не найден. Проверь код.")
+        token_id, highlights, segments, expires_at, redeemed_at = token_row
+        if redeemed_at is not None:
+            raise HTTPException(status_code=409, detail="Этот токен уже использован.")
+        if expires_at <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=410, detail="Срок действия токена истёк.")
+        conn.execute(
+            """UPDATE twitch_highlights.users
+               SET credits_highlights = credits_highlights + %s,
+                   credits_segments = credits_segments + %s,
+                   updated_at = now()
+               WHERE id = %s""",
+            (highlights, segments, user["id"])
+        )
+        if highlights:
+            conn.execute(
+                """INSERT INTO twitch_highlights.credit_ledger
+                   (user_id, credit_type, amount, reason, reference_id)
+                   VALUES (%s, 'highlights', %s, 'token_redeem', %s)
+                   ON CONFLICT DO NOTHING""",
+                (user["id"], highlights, str(token_id))
+            )
+        if segments:
+            conn.execute(
+                """INSERT INTO twitch_highlights.credit_ledger
+                   (user_id, credit_type, amount, reason, reference_id)
+                   VALUES (%s, 'segments', %s, 'token_redeem', %s)
+                   ON CONFLICT DO NOTHING""",
+                (user["id"], segments, str(token_id))
+            )
+        conn.execute(
+            """UPDATE twitch_highlights.redeem_tokens
+               SET redeemed_by = %s, redeemed_at = now()
+               WHERE id = %s""",
+            (user["id"], token_id)
+        )
+        balances = conn.execute(
+            """SELECT credits_highlights, credits_segments
+               FROM twitch_highlights.users WHERE id = %s""",
+            (user["id"],)
+        ).fetchone()
+    return {
+        "ok": True,
+        "added": {"highlights": highlights, "segments": segments},
+        "credits": {"highlights": balances[0], "segments": balances[1]}
+    }
 
 
 @app.get("/auth/me")
