@@ -44,6 +44,7 @@ function App() {
   const [accountNotice, setAccountNotice] = useState('');
   const [accountNoticeError, setAccountNoticeError] = useState(false);
   const [creditBalance, setCreditBalance] = useState({ highlights: 0, segments: 0 });
+  const [paymentLoading, setPaymentLoading] = useState(false);
   const clientKey = useMemo(() => getClientKey(), []);
 
   useEffect(() => {
@@ -63,6 +64,58 @@ function App() {
       if (res.ok && data.credits) setCreditBalance(data.credits);
     } catch {}
   }
+
+  async function buyPackage() {
+    setPaymentLoading(true);
+    setAccountNotice('');
+    setAccountNoticeError(false);
+    try {
+      const res = await fetch('/api/checkout', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.confirmation_url) throw new Error(data.error || data.detail || 'Не удалось создать платёж.');
+      window.location.assign(data.confirmation_url);
+    } catch (err) {
+      setAccountNotice(err.message || 'Не удалось открыть оплату.');
+      setAccountNoticeError(true);
+      setPaymentLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    const orderId = new URLSearchParams(window.location.search).get('payment_id');
+    if (!orderId || !account) return;
+    let active = true;
+    setAccountModalOpen(true);
+    setAccountNotice('Проверяем оплату. Начислим пакет автоматически после подтверждения ЮKassa…');
+    setAccountNoticeError(false);
+    (async () => {
+      for (let attempt = 0; attempt < 18 && active; attempt++) {
+        try {
+          const res = await fetch('/api/payment-status?id=' + encodeURIComponent(orderId));
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.status === 'succeeded' && data.credited) {
+            if (active) {
+              await loadCreditBalance();
+              setAccountNotice('Оплата прошла успешно. На баланс добавлены 1 нарезка и 1 сегментация.');
+              window.history.replaceState({}, '', window.location.pathname);
+            }
+            return;
+          }
+          if (res.ok && data.status === 'canceled') {
+            if (active) {
+              setAccountNotice('Платёж отменён. Списание не выполнено.');
+              setAccountNoticeError(true);
+              window.history.replaceState({}, '', window.location.pathname);
+            }
+            return;
+          }
+        } catch {}
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+      if (active) setAccountNotice('Платёж ещё обрабатывается. Баланс обновится после подтверждения; можно закрыть это окно и вернуться позже.');
+    })();
+    return () => { active = false; };
+  }, [account]);
 
   async function redeemCredits(e) {
     e.preventDefault();
@@ -310,7 +363,7 @@ function App() {
         </form>
         <div className="package-option">
           <div><span className="package-label">ОДИН ПАКЕТ</span><strong>7 ₽</strong><small>+1 нарезка и +1 сегментация</small></div>
-          <button type="button" className="package-buy" onClick={()=>{setAccountNotice('Покупка через ЮKassa ещё подключается. Активация токенов уже работает.');setAccountNoticeError(false);}}>КУПИТЬ ПАКЕТ</button>
+          <button type="button" className="package-buy" onClick={buyPackage} disabled={paymentLoading}>{paymentLoading?'СОЗДАЁМ ПЛАТЁЖ…':'КУПИТЬ ПАКЕТ ↗'}</button>
         </div>
         {accountNotice && <div className={'notice '+(accountNoticeError?'error':'success')}>{accountNotice}</div>}
         <p className="modal-footnote">Токен действует 30 дней и может быть использован только один раз.</p>
