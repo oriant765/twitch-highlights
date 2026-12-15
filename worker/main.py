@@ -910,8 +910,10 @@ def get_job(job_id: str, x_worker_secret: str = Header(default="")):
 
 @app.post("/segment-jobs", status_code=202)
 def create_segment_job(payload: dict, background: BackgroundTasks,
-                       x_worker_secret: str = Header(default="")):
+                       x_worker_secret: str = Header(default=""),
+                       x_client_key: str = Header(default="")):
     require_secret(x_worker_secret)
+    owner_hash = client_hash(x_client_key)
     try:
         source_job_id = str(uuid.UUID(str(payload.get("source_job_id", ""))))
     except (ValueError, TypeError):
@@ -919,8 +921,8 @@ def create_segment_job(payload: dict, background: BackgroundTasks,
     with db() as conn:
         source = conn.execute(
             """SELECT status, output_storage_uri, output_duration_seconds
-               FROM twitch_highlights.jobs WHERE id=%s""",
-            (source_job_id,)
+               FROM twitch_highlights.jobs WHERE id=%s AND client_key_hash=%s""",
+            (source_job_id, owner_hash)
         ).fetchone()
         if not source or source[0] != "completed" or not source[1] or not source[2]:
             raise HTTPException(status_code=409, detail="Выбери проект с готовым видео, доступным в хранилище")
@@ -934,15 +936,18 @@ def create_segment_job(payload: dict, background: BackgroundTasks,
 
 
 @app.get("/segment-jobs")
-def list_segment_jobs(x_worker_secret: str = Header(default="")):
+def list_segment_jobs(x_worker_secret: str = Header(default=""), x_client_key: str = Header(default="")):
     require_secret(x_worker_secret)
+    owner_hash = client_hash(x_client_key)
     with db() as conn:
         rows = conn.execute(
             """SELECT sj.id, sj.source_job_id, sj.status, sj.segments, sj.error_message,
                       sj.created_at, sj.updated_at, j.stream_title
                FROM twitch_highlights.segment_jobs sj
                JOIN twitch_highlights.jobs j ON j.id=sj.source_job_id
-               ORDER BY sj.created_at DESC LIMIT 100"""
+               WHERE j.client_key_hash=%s
+               ORDER BY sj.created_at DESC LIMIT 100""",
+            (owner_hash,)
         ).fetchall()
     return {"segment_jobs": [{
         "id": str(r[0]), "source_job_id": str(r[1]), "status": r[2],
