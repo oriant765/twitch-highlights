@@ -26,7 +26,7 @@ def delete_bucket_paths(paths):
 
 
 def cleanup_expired():
-    """Delete source/intermediate files after 1 day; keep final videos and segments for 14 days."""
+    """Delete source/intermediate files 3 hours after processing; keep final videos and segments for 2 days."""
     if not HF_TOKEN:
         raise RuntimeError("HF_TOKEN is required for storage retention cleanup")
 
@@ -46,7 +46,7 @@ def cleanup_expired():
                WHERE status = 'completed'
                  AND source_storage_uri IS NOT NULL
                  AND source_deleted_at IS NULL
-                 AND COALESCE(completed_at, updated_at) <= now() - interval '1 day'
+                 AND COALESCE(completed_at, updated_at) <= now() - interval '3 hours'
                ORDER BY COALESCE(completed_at, updated_at)
                LIMIT 50"""
         ).fetchall()
@@ -82,7 +82,7 @@ def cleanup_expired():
             # storage_uri is NOT NULL; the referenced source audio object is deleted above.
             deleted_sources += 1
 
-        # Segment files have their own 14-day lifetime, independent of source cleanup.
+        # Segment files have their own 2-day lifetime, independent of source cleanup.
         # Create the table defensively so the scheduler can run before the segment
         # worker has initialized its schema on a fresh environment.
         conn.execute("""CREATE TABLE IF NOT EXISTS twitch_highlights.segment_jobs (
@@ -97,7 +97,7 @@ def cleanup_expired():
         segment_jobs = conn.execute(
             """SELECT id, segments FROM twitch_highlights.segment_jobs
                WHERE status = 'completed'
-                 AND updated_at <= now() - interval '14 days'
+                 AND updated_at <= now() - interval '2 days'
                ORDER BY updated_at
                LIMIT 50"""
         ).fetchall()
@@ -113,7 +113,7 @@ def cleanup_expired():
             conn.execute(
                 """UPDATE twitch_highlights.segment_jobs
                    SET status = 'expired', segments = '[]'::jsonb,
-                       error_message = 'Срок хранения сегментов истёк (14 дней).',
+                       error_message = 'Срок хранения сегментов истёк (2 дня).',
                        updated_at = now()
                    WHERE id = %s""",
                 (segment_job_id,)
@@ -125,7 +125,7 @@ def cleanup_expired():
                WHERE status = 'completed'
                  AND output_storage_uri IS NOT NULL
                  AND output_deleted_at IS NULL
-                 AND COALESCE(completed_at, updated_at) <= now() - interval '14 days'
+                 AND COALESCE(completed_at, updated_at) <= now() - interval '2 days'
                ORDER BY COALESCE(completed_at, updated_at)
                LIMIT 50"""
         ).fetchall()
@@ -145,7 +145,7 @@ def cleanup_expired():
             )
             deleted_outputs += 1
 
-    print(f"Retention cleanup: source/intermediate folders removed={deleted_sources}, final videos removed={deleted_outputs}, segment jobs expired={deleted_segments}")
+    print(f"Retention cleanup (source: 3h, highlights/segments: 2d): source/intermediate folders removed={deleted_sources}, final videos removed={deleted_outputs}, segment jobs expired={deleted_segments}")
     return deleted_sources, deleted_outputs, deleted_segments
 
 
