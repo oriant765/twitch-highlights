@@ -11,14 +11,88 @@ import httpx
 
 logger = logging.getLogger("twitch-highlights-groq")
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "whisper-large-v3-turbo")
+GROQ_KEY_COOLDOWN_SECONDS = 110 * 60
 MAX_FILE_BYTES = 24_000_000
 HOURLY_AUDIO_BUDGET = 6600
 DAILY_AUDIO_BUDGET = 27000
 CHUNK_TARGET_SECONDS = 650
 CHUNK_OVERLAP_SECONDS = 1.5
 GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+
+
+def _configured_groq_keys():
+    """Load primary and numbered Groq keys, plus an optional delimited key list."""
+    configured = []
+    grouped = os.getenv("GROQ_API_KEYS", "")
+    if grouped:
+        configured.extend(re.split(r"[,;\\s]+", grouped.strip()))
+
+    primary = os.getenv("GROQ_API_KEY", "").strip()
+    if primary:
+        configured.append(primary)
+
+    numbered = []
+    for name, value in os.environ.items():
+        match = re.fullmatch(r"GROQ_API_KEY_(\\d+)", name)
+        if match and value.strip():
+            numbered.append((int(match.group(1)), value.strip()))
+    configured.extend(value for _, value in sorted(numbered))
+
+    unique = []
+    seen = set()
+    for key in configured:
+        key = key.strip()
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(key)
+    return unique
+
+
+def _groq_key_hash(key):
+    import hashlib
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _get_groq_key_cooldowns(db_fn):
+    with db_fn() as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS twitch_highlights.groq_key_cooldowns (
+                   key_hash TEXT PRIMARY KEY,
+                   cooldown_until TIMESTAMPTZ NOT NULL,
+                   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+               )"""
+        )
+        rows = conn.execute(
+            """SELECT key_hash, EXTRACT(EPOCH FROM cooldown_until)
+               FROM twitch_highlights.groq_key_cooldowns
+               WHERE cooldown_until > now()"""
+        ).fetchall()
+    return {row[0]: float(row[1]) for row in rows}
+
+
+def _cooldown_groq_key(key, db_fn):
+    key_hash = _groq_key_hash(key)
+    with db_fn() as conn:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS twitch_highlights.groq_key_cooldowns (
+                   key_hash TEXT PRIMARY KEY,
+                   cooldown_until TIMESTAMPTZ NOT NULL,
+                   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+               )"""
+        )
+        conn.execute(
+            """INSERT INTO twitch_highlights.groq_key_cooldowns
+                   (key_hash, cooldown_until, updated_at)
+               VALUES (%s, to_timestamp(%s), now())
+               ON CONFLICT (key_hash) DO UPDATE
+               SET cooldown_until = GREATEST(
+                       twitch_highlights.groq_key_cooldowns.cooldown_until,
+                       EXCLUDED.cooldown_until
+                   ),
+                   updated_at = now()""",
+            (key_hash, time.time() + GROQ_KEY_COOLDOWN_SECONDS)
+        )
 
 
 def _silence_midpoints(source: Path):
@@ -46,8 +120,8 @@ def _silence_midpoints(source: Path):
 
 
 def prepare_groq_chunks(job_id, source: Path, duration: int, folder: Path, db_fn, upload_fn):
-    if not GROQ_API_KEY:
-        raise RuntimeError("GROQ_API_KEY не настроен в Railway")
+    if not _configured_groq_keys():
+        raise RuntimeError("Ключи Groq не настроены в Railway (GROQ_API_KEY, GROQ_API_KEY_2 и далее)")
 
     with db_fn() as conn:
         existing = conn.execute(
@@ -164,32 +238,53 @@ def _reserve_audio(job_id, chunk_id, audio_seconds, db_fn):
         return True, None
 
 
-def _call_groq(audio_path: Path):
-    if not GROQ_API_KEY:
-        raise RuntimeError("GROQ_API_KEY не настроен в Railway")
-    with audio_path.open("rb") as audio:
-        response = httpx.post(
-            GROQ_URL,
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            data={
-                "model": GROQ_MODEL,
-                "response_format": "verbose_json",
-                "temperature": "0",
-                "timestamp_granularities[]": "segment"
-            },
-            files={"file": (audio_path.name, audio, "audio/mpeg")},
-            timeout=900
-        )
-    if response.status_code == 429:
-        retry_after = response.headers.get("retry-after", "60")
-        try:
-            delay = max(60, int(float(retry_after)))
-        except ValueError:
-            delay = 60
+def _call_groq(audio_path: Path, db_fn):
+    keys = _configured_groq_keys()
+    if not keys:
+        raise RuntimeError("Ключи Groq не настроены в Railway (GROQ_API_KEY, GROQ_API_KEY_2 и далее)")
+
+    cooldowns = _get_groq_key_cooldowns(db_fn)
+    now = time.time()
+    available = [
+        (index, key) for index, key in enumerate(keys, 1)
+        if cooldowns.get(_groq_key_hash(key), 0) <= now
+    ]
+    if not available:
+        next_available = min(cooldowns.get(_groq_key_hash(key), now) for key in keys)
+        delay = max(1, int(next_available - now))
         raise RuntimeError(f"GROQ_RATE_LIMIT:{delay}")
-    if response.status_code >= 400:
-        raise RuntimeError(f"Groq API {response.status_code}: {response.text[:1500]}")
-    return response.json()
+
+    for index, key in available:
+        with audio_path.open("rb") as audio:
+            response = httpx.post(
+                GROQ_URL,
+                headers={"Authorization": f"Bearer {key}"},
+                data={
+                    "model": GROQ_MODEL,
+                    "response_format": "verbose_json",
+                    "temperature": "0",
+                    "timestamp_granularities[]": "segment"
+                },
+                files={"file": (audio_path.name, audio, "audio/mpeg")},
+                timeout=900
+            )
+
+        if response.status_code == 429:
+            _cooldown_groq_key(key, db_fn)
+            logger.warning(
+                "Groq key %s/%s reached a rate limit; switching to the next key (cooldown: 110 minutes)",
+                index, len(keys)
+            )
+            continue
+        if response.status_code >= 400:
+            raise RuntimeError(f"Groq API {response.status_code}: {response.text[:1500]}")
+        logger.info("Groq transcription request succeeded with key %s/%s", index, len(keys))
+        return response.json()
+
+    cooldowns = _get_groq_key_cooldowns(db_fn)
+    next_available = min(cooldowns.get(_groq_key_hash(key), time.time()) for key in keys)
+    delay = max(1, int(next_available - time.time()))
+    raise RuntimeError(f"GROQ_RATE_LIMIT:{delay}")
 
 
 def transcribe_pending_chunks(job_id, folder: Path, db_fn, download_fn):
@@ -215,7 +310,7 @@ def transcribe_pending_chunks(job_id, folder: Path, db_fn, download_fn):
         audio_path = folder / f"resume_chunk_{chunk_index:04d}.mp3"
         download_fn(storage_uri, audio_path)
         try:
-            result = _call_groq(audio_path)
+            result = _call_groq(audio_path, db_fn)
         except RuntimeError as exc:
             message = str(exc)
             if message.startswith("GROQ_RATE_LIMIT:"):
