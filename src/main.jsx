@@ -36,7 +36,29 @@ function App() {
   const [segmentMessage, setSegmentMessage] = useState('');
   const [segmentHistoryLoading, setSegmentHistoryLoading] = useState(false);
   const [segmentHistoryError, setSegmentHistoryError] = useState('');
+  const [account, setAccount] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
   const clientKey = useMemo(() => getClientKey(), []);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/me')
+      .then(res => res.json())
+      .then(data => { if (active) setAccount(data.user || null); })
+      .catch(() => {})
+      .finally(() => { if (active) setAuthLoading(false); });
+    return () => { active = false; };
+  }, []);
+
+  async function signOut() {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } finally {
+      setAccount(null);
+      await loadJobs().catch(() => {});
+      if (activeTab === 'segments') await loadSegmentJobs().catch(() => {});
+    }
+  }
 
   async function loadJobs() {
     const res = await fetch('/api/jobs?list=1', { headers: { 'x-client-key': clientKey } });
@@ -175,7 +197,7 @@ function App() {
   const formatDate = value => value ? new Date(value).toLocaleString('ru-RU') : '';
 
   return <main className="shell">
-    <nav className="nav"><a className="brand" href="#"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /> ORIANT <span className="muted">/ Twitch Highlights</span></a><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div></nav>
+    <nav className="nav"><a className="brand" href="#"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /> ORIANT <span className="muted">/ Twitch Highlights</span></a><div className="nav-actions"><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div><div className="account-area">{account ? <><div className="account-profile">{account.avatar_url && <img src={account.avatar_url} alt="" referrerPolicy="no-referrer" />}<span>{account.name || account.github_login}</span></div><button className="account-button" onClick={signOut}>ВЫЙТИ</button></> : <a className="account-button login" href="/api/auth/github/start">{authLoading ? '...' : 'ВОЙТИ ЧЕРЕЗ GITHUB'}</a>}</div></div></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты.</h1>
