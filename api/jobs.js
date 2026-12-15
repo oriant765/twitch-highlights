@@ -10,7 +10,7 @@ export default async function handler(req, res) {
   if (hasAccountSession) {
     try {
       const sessionResponse = await fetch(new URL('/auth/session', worker), {
-        headers: { 'x-worker-secret': secret, cookie }
+        headers: { 'x-worker-secret': secret, cookie, 'x-guest-client-key': clientKey || '' }
       });
       if (!sessionResponse.ok) return res.status(401).json({ error: 'Сессия аккаунта истекла. Войди снова.' });
       const sessionData = await sessionResponse.json();
