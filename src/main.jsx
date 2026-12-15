@@ -366,7 +366,6 @@ function App() {
           <button type="button" className="package-buy" onClick={buyPackage} disabled={paymentLoading}>{paymentLoading?'СОЗДАЁМ ПЛАТЁЖ…':'КУПИТЬ ПАКЕТ ↗'}</button>
         </div>
         {accountNotice && <div className={'notice '+(accountNoticeError?'error':'success')}>{accountNotice}</div>}
-        <p className="modal-footnote">Токен действует 30 дней и может быть использован только один раз.</p>
       </section>
     </div>}
     <footer><span>© 2026 ORIANT</span></footer>
