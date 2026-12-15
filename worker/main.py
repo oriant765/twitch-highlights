@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import json
@@ -200,6 +201,182 @@ def auth_github_callback(
     except Exception as exc:
         logger.exception("GitHub OAuth callback failed")
         raise HTTPException(status_code=502, detail=f"GitHub sign-in failed: {str(exc)[:250]}")
+
+
+
+YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "")
+YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "")
+PACKAGE_PRICE = "7.00"
+
+
+def yookassa_api_request(path: str, method: str = "GET", payload=None, idempotence_key: str = ""):
+    if not YOOKASSA_SHOP_ID or not YOOKASSA_SECRET_KEY:
+        raise RuntimeError("YooKassa credentials are not configured")
+    credentials = base64.b64encode(f"{YOOKASSA_SHOP_ID}:{YOOKASSA_SECRET_KEY}".encode()).decode()
+    headers = {
+        "Authorization": f"Basic {credentials}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Oriant-Twitch-Highlights"
+    }
+    if idempotence_key:
+        headers["Idempotence-Key"] = idempotence_key
+    body = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(
+        f"https://api.yookassa.ru/v3{path}", data=body, headers=headers, method=method
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        if hasattr(exc, "read"):
+            detail = exc.read().decode("utf-8", "replace")
+            logger.error("YooKassa API error: %s", detail[:1200])
+        raise
+
+
+@app.post("/payments/create")
+def create_package_payment(
+    oriant_session: str = Cookie(default=""),
+    x_worker_secret: str = Header(default="")
+):
+    require_secret(x_worker_secret)
+    user = get_session_user(oriant_session)
+    if not user:
+        raise HTTPException(status_code=401, detail="Войди через GitHub, чтобы купить пакет.")
+    order_id = str(uuid.uuid4())
+    idempotency_key = str(uuid.uuid4())
+    return_url = f"{APP_BASE_URL}/?payment_id={order_id}"
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO twitch_highlights.payments
+               (id, user_id, provider, idempotency_key, amount, currency, status)
+               VALUES (%s, %s, 'yookassa', %s, %s, 'RUB', 'pending')""",
+            (order_id, user["id"], idempotency_key, PACKAGE_PRICE)
+        )
+    try:
+        payment = yookassa_api_request(
+            "/payments", method="POST", idempotence_key=idempotency_key,
+            payload={
+                "amount": {"value": PACKAGE_PRICE, "currency": "RUB"},
+                "capture": True,
+                "confirmation": {"type": "redirect", "return_url": return_url},
+                "description": "Пакет Twitch Highlights — 1 нарезка и 1 сегментация",
+                "metadata": {"order_id": order_id, "user_id": user["id"]}
+            }
+        )
+        confirmation_url = (payment.get("confirmation") or {}).get("confirmation_url")
+        if not payment.get("id") or not confirmation_url:
+            raise RuntimeError("YooKassa did not return a confirmation URL")
+        with db() as conn:
+            conn.execute(
+                """UPDATE twitch_highlights.payments
+                   SET provider_payment_id = %s, status = %s, updated_at = now()
+                   WHERE id = %s""",
+                (payment["id"], payment.get("status", "pending"), order_id)
+            )
+        return {"ok": True, "payment_id": order_id, "confirmation_url": confirmation_url}
+    except Exception:
+        with db() as conn:
+            conn.execute(
+                """UPDATE twitch_highlights.payments
+                   SET status = 'failed', updated_at = now() WHERE id = %s AND provider_payment_id IS NULL""",
+                (order_id,)
+            )
+        logger.exception("Could not create YooKassa payment for order %s", order_id)
+        raise HTTPException(status_code=502, detail="Не удалось создать платёж. Попробуй ещё раз.")
+
+
+@app.get("/payments/status/{order_id}")
+def get_payment_status(
+    order_id: str,
+    oriant_session: str = Cookie(default=""),
+    x_worker_secret: str = Header(default="")
+):
+    require_secret(x_worker_secret)
+    user = get_session_user(oriant_session)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not signed in")
+    with db() as conn:
+        row = conn.execute(
+            """SELECT status, credited_at FROM twitch_highlights.payments
+               WHERE id = %s AND user_id = %s""",
+            (order_id, user["id"])
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    return {"status": row[0], "credited": row[1] is not None}
+
+
+@app.post("/payments/yookassa/webhook")
+def yookassa_webhook(payload: dict):
+    event = payload.get("event")
+    obj = payload.get("object") or {}
+    provider_payment_id = obj.get("id")
+    if not provider_payment_id:
+        return {"ok": True}
+    if event not in {"payment.succeeded", "payment.canceled"}:
+        return {"ok": True}
+    # Never trust webhook fields alone: fetch the payment directly from YooKassa.
+    try:
+        confirmed = yookassa_api_request(f"/payments/{provider_payment_id}")
+    except Exception:
+        logger.exception("Could not verify YooKassa webhook for payment %s", provider_payment_id)
+        raise HTTPException(status_code=503, detail="Payment verification temporarily unavailable")
+    status = confirmed.get("status")
+    if event == "payment.canceled" and status == "canceled":
+        with db() as conn:
+            conn.execute(
+                """UPDATE twitch_highlights.payments SET status = 'canceled', updated_at = now()
+                   WHERE provider = 'yookassa' AND provider_payment_id = %s AND credited_at IS NULL""",
+                (provider_payment_id,)
+            )
+        return {"ok": True}
+    if status != "succeeded" or confirmed.get("paid") is not True:
+        return {"ok": True}
+    amount = confirmed.get("amount") or {}
+    metadata = confirmed.get("metadata") or {}
+    order_id = metadata.get("order_id")
+    if amount.get("value") != PACKAGE_PRICE or amount.get("currency") != "RUB" or not order_id:
+        logger.error("YooKassa payment %s has unexpected amount or metadata", provider_payment_id)
+        raise HTTPException(status_code=400, detail="Payment data mismatch")
+    with db() as conn:
+        payment_row = conn.execute(
+            """SELECT id, user_id, amount, currency, credited_at
+               FROM twitch_highlights.payments
+               WHERE id = %s AND provider = 'yookassa' AND provider_payment_id = %s
+               FOR UPDATE""",
+            (order_id, provider_payment_id)
+        ).fetchone()
+        if not payment_row:
+            raise HTTPException(status_code=404, detail="Payment order not found")
+        payment_id, user_id, stored_amount, currency, credited_at = payment_row
+        if str(stored_amount) not in {"7.00", "7"} or currency != "RUB":
+            raise HTTPException(status_code=400, detail="Stored payment amount mismatch")
+        if credited_at is None:
+            conn.execute(
+                """UPDATE twitch_highlights.users
+                   SET credits_highlights = credits_highlights + 1,
+                       credits_segments = credits_segments + 1,
+                       updated_at = now()
+                   WHERE id = %s""",
+                (user_id,)
+            )
+            conn.execute(
+                """INSERT INTO twitch_highlights.credit_ledger
+                   (user_id, credit_type, amount, reason, reference_id)
+                   VALUES (%s, 'highlights', 1, 'package_purchase', %s),
+                          (%s, 'segments', 1, 'package_purchase', %s)
+                   ON CONFLICT DO NOTHING""",
+                (user_id, str(payment_id), user_id, str(payment_id))
+            )
+            conn.execute(
+                """UPDATE twitch_highlights.payments
+                   SET status = 'succeeded', credited_at = now(), updated_at = now()
+                   WHERE id = %s""",
+                (payment_id,)
+            )
+    return {"ok": True}
 
 
 class RedeemTokenRequest(BaseModel):
