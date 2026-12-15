@@ -56,6 +56,14 @@ function App() {
     return () => { active = false; };
   }, []);
 
+  async function loadCreditBalance() {
+    try {
+      const res = await fetch('/api/credits');
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.credits) setCreditBalance(data.credits);
+    } catch {}
+  }
+
   async function redeemCredits(e) {
     e.preventDefault();
     setRedeemLoading(true);
@@ -227,7 +235,7 @@ function App() {
   const formatDate = value => value ? new Date(value).toLocaleString('ru-RU') : '';
 
   return <main className="shell">
-    <nav className="nav"><a className="brand" href="#"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /> ORIANT <span className="muted">/ Twitch Highlights</span></a><div className="nav-actions"><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div><div className="account-area">{account ? <><button type="button" className="account-profile account-profile-trigger" onClick={()=>{setAccountNotice("");setAccountModalOpen(true);}} aria-label="Открыть баланс и активацию токена">{account.avatar_url && <img src={account.avatar_url} alt="" referrerPolicy="no-referrer" />}<span>{account.name || account.github_login}</span></button><button className="account-button" onClick={signOut}>ВЫЙТИ</button></> : <a className="account-button login" href="/api/auth/github/start">{authLoading ? '...' : 'ВОЙТИ ЧЕРЕЗ GITHUB'}</a>}</div></div></nav>
+    <nav className="nav"><a className="brand" href="#"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /> ORIANT <span className="muted">/ Twitch Highlights</span></a><div className="nav-actions"><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div><div className="account-area">{account ? <><button type="button" className="account-profile account-profile-trigger" onClick={()=>{setAccountNotice("");setAccountModalOpen(true);loadCreditBalance();}} aria-label="Открыть баланс и активацию токена">{account.avatar_url && <img src={account.avatar_url} alt="" referrerPolicy="no-referrer" />}<span>{account.name || account.github_login}</span></button><button className="account-button" onClick={signOut}>ВЫЙТИ</button></> : <a className="account-button login" href="/api/auth/github/start">{authLoading ? '...' : 'ВОЙТИ ЧЕРЕЗ GITHUB'}</a>}</div></div></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты.</h1>
