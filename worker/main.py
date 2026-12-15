@@ -211,11 +211,26 @@ def auth_me(oriant_session: str = Cookie(default=""), x_worker_secret: str = Hea
 
 
 @app.get("/auth/session")
-def auth_session(oriant_session: str = Cookie(default=""), x_worker_secret: str = Header(default="")):
+def auth_session(
+    oriant_session: str = Cookie(default=""),
+    x_worker_secret: str = Header(default=""),
+    x_guest_client_key: str = Header(default="")
+):
     require_secret(x_worker_secret)
     user = get_session_user(oriant_session)
     if not user:
         raise HTTPException(status_code=401, detail="Not signed in")
+    if x_guest_client_key and x_guest_client_key != user["client_key"]:
+        try:
+            guest_hash = client_hash(x_guest_client_key)
+            account_hash = client_hash(user["client_key"])
+            with db() as conn:
+                conn.execute(
+                    "UPDATE twitch_highlights.jobs SET client_key_hash = %s WHERE client_key_hash = %s",
+                    (account_hash, guest_hash)
+                )
+        except HTTPException:
+            pass
     return {"user": user}
 
 
