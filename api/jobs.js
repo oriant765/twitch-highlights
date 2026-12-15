@@ -3,10 +3,26 @@ export default async function handler(req, res) {
   const secret = process.env.WORKER_API_SECRET;
   const clientKey = req.headers['x-client-key'];
   if (!worker || !secret) return res.status(503).json({ error: 'Обработчик видео ещё не настроен.' });
-  if (typeof clientKey !== 'string' || !/^[0-9a-f-]{36}$/i.test(clientKey)) {
+
+  let effectiveClientKey = clientKey;
+  const cookie = req.headers.cookie || '';
+  const hasAccountSession = /(?:^|;\\s*)oriant_session=/.test(cookie);
+  if (hasAccountSession) {
+    try {
+      const sessionResponse = await fetch(new URL('/auth/session', worker), {
+        headers: { 'x-worker-secret': secret, cookie }
+      });
+      if (!sessionResponse.ok) return res.status(401).json({ error: 'Сессия аккаунта истекла. Войди снова.' });
+      const sessionData = await sessionResponse.json();
+      effectiveClientKey = sessionData.user?.client_key;
+    } catch {
+      return res.status(503).json({ error: 'Не удалось проверить сессию аккаунта.' });
+    }
+  }
+  if (typeof effectiveClientKey !== 'string' || !/^[0-9a-f-]{36}$/i.test(effectiveClientKey)) {
     return res.status(401).json({ error: 'Не найден ключ доступа к вашим проектам. Обновите страницу.' });
   }
-  const headers = { 'x-worker-secret': secret, 'x-client-key': clientKey };
+  const headers = { 'x-worker-secret': secret, 'x-client-key': effectiveClientKey };
 
   if (req.method === 'POST') {
     const { vod_url, quality } = req.body || {};
