@@ -206,6 +206,24 @@ class RedeemTokenRequest(BaseModel):
     token: str = Field(min_length=10, max_length=160)
 
 
+@app.get("/credits")
+def get_credits(
+    oriant_session: str = Cookie(default=""),
+    x_worker_secret: str = Header(default="")
+):
+    require_secret(x_worker_secret)
+    user = get_session_user(oriant_session)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not signed in")
+    with db() as conn:
+        row = conn.execute(
+            """SELECT credits_highlights, credits_segments
+               FROM twitch_highlights.users WHERE id = %s""",
+            (user["id"],)
+        ).fetchone()
+    return {"credits": {"highlights": row[0], "segments": row[1]} if row else {"highlights": 0, "segments": 0}}
+
+
 @app.post("/credits/redeem")
 def redeem_highlights_token(
     payload: RedeemTokenRequest,
