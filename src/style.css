@@ -28,3 +28,31 @@
 .account-button:hover{background:#a78bfa30}
 @media(max-width:900px){.nav{height:auto;min-height:82px;padding:15px 0;gap:12px;align-items:flex-start;flex-direction:column}.nav-actions{width:100%;justify-content:space-between;flex-wrap:wrap}.account-area{margin-left:auto}}
 @media(max-width:650px){.nav-actions{align-items:flex-start;flex-direction:column}.account-area{margin-left:0}.account-button{min-height:36px}.account-profile{max-width:190px}}
+
+.account-profile-trigger{border:0;background:transparent;padding:0;cursor:pointer;font:inherit;text-align:left}
+.account-profile-trigger:hover{color:#fff}
+.account-profile-trigger:focus-visible{outline:2px solid #a78bfa;outline-offset:5px;border-radius:6px}
+.account-modal-backdrop{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:20px;background:#03050bd9;backdrop-filter:blur(9px)}
+.account-modal{position:relative;width:min(100%,470px);max-height:min(90vh,760px);overflow:auto;padding:30px;border:1px solid #ffffff20;border-radius:18px;background:linear-gradient(145deg,#171b2b,#0d111c);box-shadow:0 30px 120px #000b}
+.modal-close{position:absolute;right:17px;top:13px;width:34px;height:34px;border:1px solid #ffffff20;border-radius:8px;background:#ffffff08;color:#aeb4c5;font-size:23px;cursor:pointer}
+.modal-eyebrow{font:9px 'DM Mono';letter-spacing:1.4px;color:#b9a7ff}
+.account-modal h2{margin:12px 0 8px;font-size:25px;letter-spacing:-.8px}
+.modal-description{margin:0 0 20px;color:#969db0;font-size:12px;line-height:1.7}
+.credit-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:23px}
+.credit-grid>div{display:flex;flex-direction:column;gap:5px;padding:16px;border:1px solid #a78bfa30;border-radius:10px;background:#a78bfa0b}
+.credit-grid strong{font:700 26px 'DM Mono';color:#d4c8ff}
+.credit-grid span,.redeem-form>label,.package-label{font:9px 'DM Mono';letter-spacing:1px;color:#858ca1}
+.redeem-form{display:grid;gap:11px}
+.redeem-form>label{margin:0}
+.redeem-form input{width:100%;height:49px;padding:0 14px;border:1px solid #ffffff24;border-radius:8px;outline:0;background:#090d17;color:#fff;font:13px 'DM Mono';letter-spacing:.4px}
+.redeem-form input:focus{border-color:#a78bfa99}
+.redeem-form input::placeholder{color:#555d70}
+.package-option{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:20px;padding:16px;border:1px solid #ffffff18;border-radius:10px;background:#0b0f19}
+.package-option>div{display:flex;flex-direction:column;gap:5px}
+.package-option strong{font:700 23px 'DM Mono';color:#fff}
+.package-option small{font:10px Manrope;letter-spacing:0;color:#858ca1}
+.package-buy{min-height:40px;padding:0 13px;border:1px solid #a78bfa66;border-radius:7px;background:#a78bfa20;color:#d7ccff;font:800 9px 'DM Mono';letter-spacing:.5px;white-space:nowrap;cursor:pointer}
+.package-buy:hover{background:#a78bfa35}
+.modal-footnote{margin:15px 0 0;color:#666e82;font-size:10px;line-height:1.6}
+.account-modal .notice{font-size:11px;line-height:1.6}
+@media(max-width:520px){.account-modal{padding:24px 18px}.package-option{align-items:flex-start;flex-direction:column}.package-buy{width:100%}}
