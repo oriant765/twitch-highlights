@@ -18,3 +18,13 @@
 .segment-dropdown[open]>summary:after{content:'−'}
 .segment-dropdown>summary span{margin-left:auto;color:#7f879b;font-size:9px;font-weight:400}
 .segment-dropdown .segment-results{padding:0 12px 12px;margin-top:0}
+
+.nav-actions{display:flex;align-items:center;gap:14px;min-width:0}
+.account-area{display:flex;align-items:center;gap:9px;min-width:0}
+.account-profile{display:flex;align-items:center;gap:8px;max-width:145px;color:#c5cada;font-size:11px;font-weight:700;white-space:nowrap;overflow:hidden}
+.account-profile img{width:26px;height:26px;border-radius:50%;object-fit:cover;border:1px solid #ffffff24}
+.account-profile span{overflow:hidden;text-overflow:ellipsis}
+.account-button{display:inline-flex;align-items:center;justify-content:center;min-height:34px;padding:0 11px;border:1px solid #a78bfa55;border-radius:7px;background:#a78bfa18;color:#d7ccff;text-decoration:none;font:800 9px 'DM Mono';letter-spacing:.6px;white-space:nowrap;cursor:pointer}
+.account-button:hover{background:#a78bfa30}
+@media(max-width:900px){.nav{height:auto;min-height:82px;padding:15px 0;gap:12px;align-items:flex-start;flex-direction:column}.nav-actions{width:100%;justify-content:space-between;flex-wrap:wrap}.account-area{margin-left:auto}}
+@media(max-width:650px){.nav-actions{align-items:flex-start;flex-direction:column}.account-area{margin-left:0}.account-button{min-height:36px}.account-profile{max-width:190px}}
