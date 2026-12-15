@@ -38,6 +38,12 @@ function App() {
   const [segmentHistoryError, setSegmentHistoryError] = useState('');
   const [account, setAccount] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [redeemToken, setRedeemToken] = useState('');
+  const [redeemLoading, setRedeemLoading] = useState(false);
+  const [accountNotice, setAccountNotice] = useState('');
+  const [accountNoticeError, setAccountNoticeError] = useState(false);
+  const [creditBalance, setCreditBalance] = useState({ highlights: 0, segments: 0 });
   const clientKey = useMemo(() => getClientKey(), []);
 
   useEffect(() => {
@@ -49,6 +55,30 @@ function App() {
       .finally(() => { if (active) setAuthLoading(false); });
     return () => { active = false; };
   }, []);
+
+  async function redeemCredits(e) {
+    e.preventDefault();
+    setRedeemLoading(true);
+    setAccountNotice('');
+    setAccountNoticeError(false);
+    try {
+      const res = await fetch('/api/credits', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: redeemToken.trim() })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || data.error || 'Не удалось активировать токен');
+      setCreditBalance(data.credits || { highlights: 0, segments: 0 });
+      setRedeemToken('');
+      setAccountNotice(`Токен активирован: +${data.added?.highlights || 0} нарезок и +${data.added?.segments || 0} сегментаций.`);
+    } catch (err) {
+      setAccountNotice(err.message || 'Не удалось активировать токен.');
+      setAccountNoticeError(true);
+    } finally {
+      setRedeemLoading(false);
+    }
+  }
 
   async function signOut() {
     try {
@@ -197,7 +227,7 @@ function App() {
   const formatDate = value => value ? new Date(value).toLocaleString('ru-RU') : '';
 
   return <main className="shell">
-    <nav className="nav"><a className="brand" href="#"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /> ORIANT <span className="muted">/ Twitch Highlights</span></a><div className="nav-actions"><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div><div className="account-area">{account ? <><div className="account-profile">{account.avatar_url && <img src={account.avatar_url} alt="" referrerPolicy="no-referrer" />}<span>{account.name || account.github_login}</span></div><button className="account-button" onClick={signOut}>ВЫЙТИ</button></> : <a className="account-button login" href="/api/auth/github/start">{authLoading ? '...' : 'ВОЙТИ ЧЕРЕЗ GITHUB'}</a>}</div></div></nav>
+    <nav className="nav"><a className="brand" href="#"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /> ORIANT <span className="muted">/ Twitch Highlights</span></a><div className="nav-actions"><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div><div className="account-area">{account ? <><button type="button" className="account-profile account-profile-trigger" onClick={()=>{setAccountNotice("");setAccountModalOpen(true);}} aria-label="Открыть баланс и активацию токена">{account.avatar_url && <img src={account.avatar_url} alt="" referrerPolicy="no-referrer" />}<span>{account.name || account.github_login}</span></button><button className="account-button" onClick={signOut}>ВЫЙТИ</button></> : <a className="account-button login" href="/api/auth/github/start">{authLoading ? '...' : 'ВОЙТИ ЧЕРЕЗ GITHUB'}</a>}</div></div></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты.</h1>
@@ -255,6 +285,29 @@ function App() {
           {job.status === 'completed' && job.download_url && <div className="result-actions"><video controls preload="none" src={job.download_url}/><a className="download-link" href={job.download_url}>СКАЧАТЬ ГОТОВОЕ ВИДЕО ↗</a></div>}
         </article>)}</div>}
     </section>}
+    {accountModalOpen && <div className="account-modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setAccountModalOpen(false);}}>
+      <section className="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-modal-title">
+        <button type="button" className="modal-close" onClick={()=>setAccountModalOpen(false)} aria-label="Закрыть">×</button>
+        <div className="modal-eyebrow">TWITCH HIGHLIGHTS · ACCOUNT</div>
+        <h2 id="account-modal-title">Баланс и пакеты</h2>
+        <p className="modal-description">Активируй одноразовый токен или пополни доступ к обработке видео.</p>
+        <div className="credit-grid">
+          <div><strong>{creditBalance.highlights}</strong><span>НАРЕЗКИ</span></div>
+          <div><strong>{creditBalance.segments}</strong><span>СЕГМЕНТАЦИИ</span></div>
+        </div>
+        <form className="redeem-form" onSubmit={redeemCredits}>
+          <label htmlFor="redeem-token">АКТИВАЦИЯ ТОКЕНА</label>
+          <input id="redeem-token" value={redeemToken} onChange={e=>setRedeemToken(e.target.value)} placeholder="TH-ВСТАВЬТЕ-КОД" autoComplete="off" required />
+          <button className="submit" disabled={redeemLoading || !redeemToken.trim()}>{redeemLoading?'ПРОВЕРЯЕМ ТОКЕН…':'АКТИВИРОВАТЬ ТОКЕН ↗'}</button>
+        </form>
+        <div className="package-option">
+          <div><span className="package-label">ОДИН ПАКЕТ</span><strong>7 ₽</strong><small>+1 нарезка и +1 сегментация</small></div>
+          <button type="button" className="package-buy" onClick={()=>{setAccountNotice('Покупка через ЮKassa ещё подключается. Активация токенов уже работает.');setAccountNoticeError(false);}}>КУПИТЬ ПАКЕТ</button>
+        </div>
+        {accountNotice && <div className={'notice '+(accountNoticeError?'error':'success')}>{accountNotice}</div>}
+        <p className="modal-footnote">Токен действует 30 дней и может быть использован только один раз.</p>
+      </section>
+    </div>}
     <footer><span>© 2026 ORIANT</span></footer>
   </main>;
 }
