@@ -7,7 +7,7 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
   const cookie = req.headers.cookie || '';
-  if (!/(?:^|;\\s*)oriant_session=/.test(cookie)) {
+  if (!/(?:^|;\s*)oriant_session=/.test(cookie)) {
     return res.status(401).json({ error: 'Войди через GitHub, чтобы активировать токен.' });
   }
   const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
