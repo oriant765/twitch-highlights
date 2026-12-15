@@ -10,7 +10,7 @@ export default async function handler(req, res) {
 
   let effectiveClientKey = clientKey;
   const cookie = req.headers.cookie || '';
-  const hasAccountSession = /(?:^|;\\s*)oriant_session=/.test(cookie);
+  const hasAccountSession = /(?:^|;\s*)oriant_session=/.test(cookie);
   if (hasAccountSession) {
     if (!authWorker) return res.status(503).json({ error: 'Сервис авторизации недоступен.' });
     try {
