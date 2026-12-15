@@ -287,53 +287,19 @@ def create_package_payment(
         raise HTTPException(status_code=502, detail="Не удалось создать платёж. Попробуй ещё раз.")
 
 
-@app.get("/payments/status/{order_id}")
-def get_payment_status(
-    order_id: str,
-    oriant_session: str = Cookie(default=""),
-    x_worker_secret: str = Header(default="")
-):
-    require_secret(x_worker_secret)
-    user = get_session_user(oriant_session)
-    if not user:
-        raise HTTPException(status_code=401, detail="Not signed in")
-    with db() as conn:
-        row = conn.execute(
-            """SELECT status, credited_at FROM twitch_highlights.payments
-               WHERE id = %s AND user_id = %s""",
-            (order_id, user["id"])
-        ).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Payment not found")
-    return {"status": row[0], "credited": row[1] is not None}
 
-
-@app.post("/payments/yookassa/webhook")
-def yookassa_webhook(payload: dict):
-    event = payload.get("event")
-    obj = payload.get("object") or {}
-    provider_payment_id = obj.get("id")
-    if not provider_payment_id:
-        return {"ok": True}
-    if event not in {"payment.succeeded", "payment.canceled"}:
-        return {"ok": True}
-    # Never trust webhook fields alone: fetch the payment directly from YooKassa.
-    try:
-        confirmed = yookassa_api_request(f"/payments/{provider_payment_id}")
-    except Exception:
-        logger.exception("Could not verify YooKassa webhook for payment %s", provider_payment_id)
-        raise HTTPException(status_code=503, detail="Payment verification temporarily unavailable")
+def settle_yookassa_payment(provider_payment_id: str, confirmed: dict):
     status = confirmed.get("status")
-    if event == "payment.canceled" and status == "canceled":
+    if status == "canceled":
         with db() as conn:
             conn.execute(
                 """UPDATE twitch_highlights.payments SET status = 'canceled', updated_at = now()
                    WHERE provider = 'yookassa' AND provider_payment_id = %s AND credited_at IS NULL""",
                 (provider_payment_id,)
             )
-        return {"ok": True}
+        return {"status": "canceled", "credited": False}
     if status != "succeeded" or confirmed.get("paid") is not True:
-        return {"ok": True}
+        return {"status": status or "pending", "credited": False}
     amount = confirmed.get("amount") or {}
     metadata = confirmed.get("metadata") or {}
     order_id = metadata.get("order_id")
@@ -376,6 +342,67 @@ def yookassa_webhook(payload: dict):
                    WHERE id = %s""",
                 (payment_id,)
             )
+    with db() as conn:
+        result = conn.execute(
+            "SELECT status, credited_at FROM twitch_highlights.payments WHERE id = %s",
+            (order_id,)
+        ).fetchone()
+    return {"status": result[0], "credited": result[1] is not None}
+
+
+@app.get("/payments/status/{order_id}")
+def get_payment_status(
+    order_id: str,
+    oriant_session: str = Cookie(default=""),
+    x_worker_secret: str = Header(default="")
+):
+    require_secret(x_worker_secret)
+    user = get_session_user(oriant_session)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not signed in")
+    with db() as conn:
+        row = conn.execute(
+            """SELECT provider_payment_id, status, credited_at
+               FROM twitch_highlights.payments
+               WHERE id = %s AND user_id = %s""",
+            (order_id, user["id"])
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    provider_payment_id, stored_status, credited_at = row
+    if credited_at is not None:
+        return {"status": "succeeded", "credited": True}
+    if provider_payment_id:
+        try:
+            confirmed = yookassa_api_request(f"/payments/{provider_payment_id}")
+            result = settle_yookassa_payment(provider_payment_id, confirmed)
+            return result
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Could not poll YooKassa status for payment %s", provider_payment_id)
+            # A temporary provider error must not mark a valid payment as failed.
+    return {"status": stored_status or "pending", "credited": False}
+
+
+@app.post("/payments/yookassa/webhook")
+def yookassa_webhook(payload: dict):
+    event = payload.get("event")
+    obj = payload.get("object") or {}
+    provider_payment_id = obj.get("id")
+    if not provider_payment_id:
+        return {"ok": True}
+    if event not in {"payment.succeeded", "payment.canceled"}:
+        return {"ok": True}
+    # Never trust webhook fields alone: fetch the payment directly from YooKassa.
+    try:
+        confirmed = yookassa_api_request(f"/payments/{provider_payment_id}")
+        settle_yookassa_payment(provider_payment_id, confirmed)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Could not verify YooKassa webhook for payment %s", provider_payment_id)
+        raise HTTPException(status_code=503, detail="Payment verification temporarily unavailable")
     return {"ok": True}
 
 
