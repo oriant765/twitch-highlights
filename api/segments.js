@@ -1,16 +1,34 @@
 export default async function handler(req, res) {
   const worker = process.env.SEGMENTS_WORKER_API_URL;
+  const authWorker = process.env.WORKER_API_URL;
   const secret = process.env.WORKER_API_SECRET;
   const clientKey = req.headers['x-client-key'];
 
   if (!worker || !secret) {
     return res.status(503).json({ error: 'Сервис нарезки сегментов ещё не настроен.' });
   }
-  if (typeof clientKey !== 'string' || !/^[0-9a-f-]{36}$/i.test(clientKey)) {
+
+  let effectiveClientKey = clientKey;
+  const cookie = req.headers.cookie || '';
+  const hasAccountSession = /(?:^|;\\s*)oriant_session=/.test(cookie);
+  if (hasAccountSession) {
+    if (!authWorker) return res.status(503).json({ error: 'Сервис авторизации недоступен.' });
+    try {
+      const sessionResponse = await fetch(new URL('/auth/session', authWorker), {
+        headers: { 'x-worker-secret': secret, cookie }
+      });
+      if (!sessionResponse.ok) return res.status(401).json({ error: 'Сессия аккаунта истекла. Войди снова.' });
+      const sessionData = await sessionResponse.json();
+      effectiveClientKey = sessionData.user?.client_key;
+    } catch {
+      return res.status(503).json({ error: 'Не удалось проверить сессию аккаунта.' });
+    }
+  }
+  if (typeof effectiveClientKey !== 'string' || !/^[0-9a-f-]{36}$/i.test(effectiveClientKey)) {
     return res.status(401).json({ error: 'Не найден ключ доступа. Обновите страницу.' });
   }
 
-  const headers = { 'x-worker-secret': secret, 'x-client-key': clientKey };
+  const headers = { 'x-worker-secret': secret, 'x-client-key': effectiveClientKey };
   try {
     if (req.method === 'GET') {
       const upstream = await fetch(new URL('/segment-jobs', worker), { headers });
