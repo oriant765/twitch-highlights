@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import shutil
+import secrets
 import subprocess
 import tempfile
 import threading
@@ -12,11 +13,11 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 
 import psycopg
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import BackgroundTasks, Cookie, FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse, RedirectResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
 from groq_pipeline import prepare_groq_chunks, transcribe_pending_chunks
@@ -28,6 +29,11 @@ logger = logging.getLogger("twitch-highlights-worker")
 app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.1")
 WORKER_API_SECRET = os.getenv("WORKER_API_SECRET", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
+GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "")
+GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "")
+APP_BASE_URL = os.getenv("APP_BASE_URL", "https://twitch-highlights.vercel.app").rstrip("/")
+AUTH_SESSION_COOKIE = "oriant_session"
+AUTH_STATE_COOKIE = "oriant_oauth_state"
 HF_TOKEN = os.getenv("HF_TOKEN", "")
 HF_BUCKET = os.getenv("HF_BUCKET", "oriant765/twitch-highlights-vods")
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
@@ -59,6 +65,171 @@ def client_hash(value: str) -> str:
     if not value or len(value) != 36:
         raise HTTPException(status_code=401, detail="Client key required")
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def auth_token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def github_api_request(url: str, token: str = "", form_data=None):
+    headers = {"Accept": "application/json", "User-Agent": "Oriant-Twitch-Highlights"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = urlencode(form_data).encode() if form_data is not None else None
+    if form_data is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    request = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(request, timeout=25) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def get_session_user(token: str):
+    if not token:
+        return None
+    token_hash = auth_token_hash(token)
+    with db() as conn:
+        row = conn.execute(
+            """SELECT u.id, u.github_login, u.display_name, u.email, u.avatar_url,
+                      u.client_key, s.id
+               FROM twitch_highlights.user_sessions s
+               JOIN twitch_highlights.users u ON u.id = s.user_id
+               WHERE s.token_hash = %s AND s.expires_at > now()""",
+            (token_hash,)
+        ).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE twitch_highlights.user_sessions SET last_seen_at = now() WHERE id = %s",
+                (row[6],)
+            )
+    if not row:
+        return None
+    return {
+        "id": str(row[0]), "github_login": row[1], "name": row[2],
+        "email": row[3], "avatar_url": row[4], "client_key": str(row[5])
+    }
+
+
+@app.get("/auth/github/start")
+def auth_github_start(x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    if not GITHUB_CLIENT_ID or not GITHUB_CLIENT_SECRET:
+        raise HTTPException(status_code=503, detail="GitHub OAuth is not configured")
+    state = secrets.token_urlsafe(32)
+    redirect_uri = f"{APP_BASE_URL}/api/auth/callback"
+    query = urlencode({
+        "client_id": GITHUB_CLIENT_ID, "redirect_uri": redirect_uri,
+        "scope": "read:user user:email", "state": state, "allow_signup": "true"
+    })
+    response = RedirectResponse(f"https://github.com/login/oauth/authorize?{query}", status_code=302)
+    response.set_cookie(
+        AUTH_STATE_COOKIE, state, max_age=600, httponly=True, secure=True,
+        samesite="lax", path="/api/auth"
+    )
+    return response
+
+
+@app.get("/auth/callback")
+def auth_github_callback(
+    code: str = "",
+    state: str = "",
+    oriant_oauth_state: str = Cookie(default=""),
+    x_worker_secret: str = Header(default="")
+):
+    require_secret(x_worker_secret)
+    if not GITHUB_CLIENT_ID or not GITHUB_CLIENT_SECRET:
+        raise HTTPException(status_code=503, detail="GitHub OAuth is not configured")
+    if not code or not state or not oriant_oauth_state or not secrets.compare_digest(state, oriant_oauth_state):
+        raise HTTPException(status_code=400, detail="GitHub sign-in state is invalid or expired")
+    try:
+        token_data = github_api_request(
+            "https://github.com/login/oauth/access_token",
+            form_data={
+                "client_id": GITHUB_CLIENT_ID, "client_secret": GITHUB_CLIENT_SECRET,
+                "code": code, "redirect_uri": f"{APP_BASE_URL}/api/auth/callback"
+            }
+        )
+        access_token = token_data.get("access_token")
+        if not access_token:
+            raise RuntimeError("GitHub did not return an access token")
+        profile = github_api_request("https://api.github.com/user", token=access_token)
+        email = profile.get("email")
+        if not email:
+            try:
+                emails = github_api_request("https://api.github.com/user/emails", token=access_token)
+                preferred = next((item for item in emails if item.get("primary") and item.get("verified")), None)
+                email = preferred.get("email") if preferred else None
+            except Exception:
+                logger.warning("Could not retrieve verified GitHub email for account %s", profile.get("id"))
+        github_id = int(profile["id"])
+        login = str(profile.get("login") or "")
+        if not login:
+            raise RuntimeError("GitHub profile did not include a login")
+        display_name = profile.get("name") or login
+        avatar_url = profile.get("avatar_url")
+        with db() as conn:
+            conn.execute("DELETE FROM twitch_highlights.user_sessions WHERE expires_at <= now()")
+            user = conn.execute(
+                """INSERT INTO twitch_highlights.users
+                   (github_id, github_login, display_name, email, avatar_url, last_login_at, updated_at)
+                   VALUES (%s, %s, %s, %s, %s, now(), now())
+                   ON CONFLICT (github_id) DO UPDATE SET
+                     github_login = EXCLUDED.github_login,
+                     display_name = EXCLUDED.display_name,
+                     email = COALESCE(EXCLUDED.email, twitch_highlights.users.email),
+                     avatar_url = EXCLUDED.avatar_url,
+                     last_login_at = now(), updated_at = now()
+                   RETURNING id, github_login, display_name, email, avatar_url, client_key""",
+                (github_id, login, display_name, email, avatar_url)
+            ).fetchone()
+            session_token = secrets.token_urlsafe(48)
+            conn.execute(
+                """INSERT INTO twitch_highlights.user_sessions (user_id, token_hash, expires_at)
+                   VALUES (%s, %s, now() + interval '30 days')""",
+                (user[0], auth_token_hash(session_token))
+            )
+        response = RedirectResponse(f"{APP_BASE_URL}/", status_code=302)
+        response.set_cookie(
+            AUTH_SESSION_COOKIE, session_token, max_age=30 * 24 * 60 * 60,
+            httponly=True, secure=True, samesite="lax", path="/"
+        )
+        response.delete_cookie(AUTH_STATE_COOKIE, path="/api/auth", secure=True, httponly=True, samesite="lax")
+        return response
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("GitHub OAuth callback failed")
+        raise HTTPException(status_code=502, detail=f"GitHub sign-in failed: {str(exc)[:250]}")
+
+
+@app.get("/auth/me")
+def auth_me(oriant_session: str = Cookie(default=""), x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    user = get_session_user(oriant_session)
+    if not user:
+        return {"user": None}
+    return {"user": {key: value for key, value in user.items() if key != "client_key"}}
+
+
+@app.get("/auth/session")
+def auth_session(oriant_session: str = Cookie(default=""), x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    user = get_session_user(oriant_session)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not signed in")
+    return {"user": user}
+
+
+@app.post("/auth/logout")
+def auth_logout(oriant_session: str = Cookie(default=""), x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    if oriant_session:
+        with db() as conn:
+            conn.execute(
+                "DELETE FROM twitch_highlights.user_sessions WHERE token_hash = %s",
+                (auth_token_hash(oriant_session),)
+            )
+    return {"ok": True}
+
 
 def twitch_video_id(url: str) -> str:
     host = (urlparse(url).hostname or "").lower()
@@ -614,8 +785,8 @@ def resume_job(job_id: str):
         with db() as conn:
             row = conn.execute(
                 """SELECT source_duration_seconds, target_percent, quality, source_storage_uri
-                   FROM twitch_highlights.jobs WHERE id = %s""",
-                (job_id,)
+                   FROM twitch_highlights.jobs WHERE id = %s AND client_key_hash = %s""",
+                (job_id, owner_hash)
             ).fetchone()
         if not row or not row[0] or not row[3]:
             raise RuntimeError("Не найдены исходный VOD или длительность задачи")
@@ -654,6 +825,28 @@ def resume_job(job_id: str):
 def ensure_schema():
     """Add retention and display metadata columns without touching other schemas."""
     with db() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS twitch_highlights.users (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            github_id bigint NOT NULL UNIQUE,
+            github_login text NOT NULL,
+            display_name text,
+            email text,
+            avatar_url text,
+            client_key uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            last_login_at timestamptz NOT NULL DEFAULT now()
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS twitch_highlights.user_sessions (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id uuid NOT NULL REFERENCES twitch_highlights.users(id) ON DELETE CASCADE,
+            token_hash text NOT NULL UNIQUE,
+            expires_at timestamptz NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            last_seen_at timestamptz NOT NULL DEFAULT now()
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS user_sessions_user_id_idx ON twitch_highlights.user_sessions(user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS user_sessions_expires_at_idx ON twitch_highlights.user_sessions(expires_at)")
         conn.execute("""ALTER TABLE twitch_highlights.jobs
             ADD COLUMN IF NOT EXISTS streamer_name text,
             ADD COLUMN IF NOT EXISTS stream_title text,
@@ -746,8 +939,9 @@ def make_download_url(job_id: str) -> str:
     return f"https://{domain}/download/{job_id}?expires={expires}&sig={signature}"
 
 @app.get("/jobs")
-def list_jobs(x_worker_secret: str = Header(default="")):
+def list_jobs(x_worker_secret: str = Header(default=""), x_client_key: str = Header(default="")):
     require_secret(x_worker_secret)
+    owner_hash = client_hash(x_client_key)
     try:
         with db() as conn:
             rows = conn.execute(
@@ -759,7 +953,9 @@ def list_jobs(x_worker_secret: str = Header(default="")):
                           (SELECT count(*) FROM twitch_highlights.transcription_chunks tc WHERE tc.job_id = twitch_highlights.jobs.id AND tc.status = 'completed'),
                           (SELECT count(*) FROM twitch_highlights.transcription_chunks tc WHERE tc.job_id = twitch_highlights.jobs.id)
                    FROM twitch_highlights.jobs
-                   ORDER BY created_at DESC LIMIT 100"""
+                   WHERE client_key_hash = %s
+                   ORDER BY created_at DESC LIMIT 100""",
+                (owner_hash,)
             ).fetchall()
             refreshed_rows = []
             for row in rows:
@@ -798,8 +994,9 @@ def list_jobs(x_worker_secret: str = Header(default="")):
         raise HTTPException(status_code=503, detail=f"Could not list jobs: {str(exc)[:300]}")
 
 @app.get("/jobs/{job_id}")
-def get_job(job_id: str, x_worker_secret: str = Header(default="")):
+def get_job(job_id: str, x_worker_secret: str = Header(default=""), x_client_key: str = Header(default="")):
     require_secret(x_worker_secret)
+    owner_hash = client_hash(x_client_key)
     try:
         with db() as conn:
             job = conn.execute(
