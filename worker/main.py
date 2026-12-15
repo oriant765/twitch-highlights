@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import urlparse, urlencode
 
 import psycopg
-from fastapi import BackgroundTasks, Cookie, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Cookie, FastAPI, Header, HTTPException, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
@@ -220,7 +220,7 @@ def auth_session(oriant_session: str = Cookie(default=""), x_worker_secret: str 
 
 
 @app.post("/auth/logout")
-def auth_logout(oriant_session: str = Cookie(default=""), x_worker_secret: str = Header(default="")):
+def auth_logout(response: Response, oriant_session: str = Cookie(default=""), x_worker_secret: str = Header(default="")):
     require_secret(x_worker_secret)
     if oriant_session:
         with db() as conn:
@@ -228,6 +228,7 @@ def auth_logout(oriant_session: str = Cookie(default=""), x_worker_secret: str =
                 "DELETE FROM twitch_highlights.user_sessions WHERE token_hash = %s",
                 (auth_token_hash(oriant_session),)
             )
+    response.delete_cookie(AUTH_SESSION_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
     return {"ok": True}
 
 
