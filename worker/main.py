@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import urlparse, urlencode
 
 import psycopg
+import httpx
 from fastapi import BackgroundTasks, Cookie, FastAPI, Header, HTTPException, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from starlette.background import BackgroundTask
@@ -30,6 +31,8 @@ logger = logging.getLogger("twitch-highlights-worker")
 
 app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.1")
 WORKER_API_SECRET = os.getenv("WORKER_API_SECRET", "")
+WORKER_ID = os.getenv("WORKER_ID", "primary").strip().lower()
+SECONDARY_WORKER_URL = os.getenv("SECONDARY_WORKER_URL", "").rstrip("/")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "")
 GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "")
@@ -53,6 +56,10 @@ class JobRequest(BaseModel):
     vod_url: HttpUrl
     target_percent: int = Field(default=30, ge=30, le=30)
     quality: str = "1080p"
+
+
+class InternalProcessJobRequest(BaseModel):
+    job_id: str
 
 def db():
     if not DATABASE_URL:
@@ -1165,7 +1172,10 @@ def ensure_schema():
             ADD COLUMN IF NOT EXISTS source_deleted_at timestamptz,
             ADD COLUMN IF NOT EXISTS output_deleted_at timestamptz,
             ADD COLUMN IF NOT EXISTS gemini_completed_segments integer NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS gemini_total_segments integer NOT NULL DEFAULT 0""")
+            ADD COLUMN IF NOT EXISTS gemini_total_segments integer NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS worker_id text""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS jobs_worker_active_idx
+            ON twitch_highlights.jobs (worker_id, status, created_at DESC)""")
         conn.execute("""UPDATE twitch_highlights.jobs
             SET completed_at = updated_at
             WHERE status = 'completed' AND completed_at IS NULL""")
@@ -1174,7 +1184,37 @@ def ensure_schema():
 @app.get("/internal/keepalive")
 def internal_keepalive(x_worker_secret: str = Header(default="")):
     require_secret(x_worker_secret)
-    return {"ok": True}
+    return {"ok": True, "worker_id": WORKER_ID}
+
+
+@app.post("/internal/process-job", status_code=202)
+def internal_process_job(
+    payload: InternalProcessJobRequest,
+    background: BackgroundTasks,
+    x_worker_secret: str = Header(default="")
+):
+    require_secret(x_worker_secret)
+    with db() as conn:
+        row = conn.execute(
+            """UPDATE twitch_highlights.jobs
+               SET status = 'starting', updated_at = now()
+               WHERE id = %s AND worker_id = %s AND status = 'queued'
+               RETURNING vod_url, target_percent, quality""",
+            (payload.job_id, WORKER_ID)
+        ).fetchone()
+        if not row:
+            existing = conn.execute(
+                "SELECT status, worker_id FROM twitch_highlights.jobs WHERE id = %s",
+                (payload.job_id,)
+            ).fetchone()
+            if existing and existing[1] == WORKER_ID and existing[0] in {
+                "starting", "downloading", "analyzing", "rendering", "uploading", "completed"
+            }:
+                return {"accepted": True, "already_started": True, "status": existing[0]}
+            raise HTTPException(status_code=409, detail="Job is not queued for this worker")
+    background.add_task(process_job, payload.job_id, row[0], row[1], row[2])
+    logger.info("Worker %s accepted job %s", WORKER_ID, payload.job_id)
+    return {"accepted": True, "worker_id": WORKER_ID}
 
 
 @app.post("/internal/resume-due")
@@ -1225,19 +1265,72 @@ def create_job(payload: JobRequest, background: BackgroundTasks,
         raise HTTPException(status_code=400, detail="quality must be 1080p, 720p or 480p")
     if not DATABASE_URL or not HF_TOKEN:
         raise HTTPException(status_code=503, detail="Worker storage/database credentials are missing")
+
     job_id = str(uuid.uuid4())
+    assigned_worker = "primary"
     try:
         with db() as conn:
+            # Serialize assignment decisions so simultaneous submissions do not all
+            # choose the same worker based on the same stale load snapshot.
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('twitch_highlights_worker_dispatch'))")
+            if SECONDARY_WORKER_URL:
+                counts = dict(conn.execute(
+                    """SELECT COALESCE(worker_id, 'primary'), count(*)
+                       FROM twitch_highlights.jobs
+                       WHERE status IN ('queued', 'starting', 'downloading', 'analyzing', 'rendering', 'uploading')
+                       GROUP BY 1"""
+                ).fetchall())
+                primary_load = int(counts.get("primary", 0))
+                secondary_load = int(counts.get("secondary", 0))
+                if secondary_load < primary_load:
+                    assigned_worker = "secondary"
+
+            initial_status = "queued" if assigned_worker == "secondary" else "starting"
             conn.execute(
                 """INSERT INTO twitch_highlights.jobs
-                   (id, vod_url, twitch_video_id, status, target_percent, quality, client_key_hash)
-                   VALUES (%s, %s, %s, 'queued', %s, %s, %s)""",
-                (job_id, str(payload.vod_url), video_id, payload.target_percent, payload.quality, owner_hash)
+                   (id, vod_url, twitch_video_id, status, target_percent, quality, client_key_hash, worker_id)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                (job_id, str(payload.vod_url), video_id, initial_status,
+                 payload.target_percent, payload.quality, owner_hash, assigned_worker)
             )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Could not create job: {str(exc)[:300]}")
-    background.add_task(process_job, job_id, str(payload.vod_url), payload.target_percent, payload.quality)
-    return {"id": job_id, "status": "queued", "target_percent": payload.target_percent}
+
+    if assigned_worker == "secondary":
+        try:
+            response = httpx.post(
+                f"{SECONDARY_WORKER_URL}/internal/process-job",
+                json={"job_id": job_id},
+                headers={"x-worker-secret": WORKER_API_SECRET},
+                timeout=15
+            )
+            response.raise_for_status()
+            logger.info("Dispatched job %s to secondary worker", job_id)
+        except Exception as exc:
+            logger.warning("Secondary worker dispatch failed for job %s: %s", job_id, exc)
+            # Claim the still-queued job atomically. If the secondary already accepted
+            # it but its response was lost, this update returns no row and prevents
+            # duplicate processing on the primary worker.
+            with db() as conn:
+                fallback = conn.execute(
+                    """UPDATE twitch_highlights.jobs
+                       SET worker_id = 'primary', status = 'starting', updated_at = now()
+                       WHERE id = %s AND worker_id = 'secondary' AND status = 'queued'
+                       RETURNING id""",
+                    (job_id,)
+                ).fetchone()
+            if fallback:
+                assigned_worker = "primary"
+                background.add_task(process_job, job_id, str(payload.vod_url),
+                                    payload.target_percent, payload.quality)
+            else:
+                logger.info("Job %s was claimed by the secondary despite the dispatch response error", job_id)
+    else:
+        background.add_task(process_job, job_id, str(payload.vod_url),
+                            payload.target_percent, payload.quality)
+
+    return {"id": job_id, "status": "queued", "target_percent": payload.target_percent,
+            "worker": assigned_worker}
 
 def make_download_url(job_id: str) -> str:
     expires = int(time.time()) + 7200
