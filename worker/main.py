@@ -1247,6 +1247,7 @@ def health():
     return {
         "ok": True,
         "service": "twitch-highlights-worker",
+        "worker_id": WORKER_ID,
         "pipeline": "groq-whisper-gemini-native-video-ffmpeg-hf",
         "database_configured": bool(DATABASE_URL),
         "hf_configured": bool(HF_TOKEN),
