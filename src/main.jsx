@@ -49,6 +49,13 @@ function App() {
   const clientKey = useMemo(() => getClientKey(), []);
 
   useEffect(() => {
+    document.body.dataset.theme = theme;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.content = theme === 'light' ? '#f5fbfa' : '#090b12';
+    try { localStorage.setItem('oriant-twitch-theme', theme); } catch {}
+  }, [theme]);
+
+  useEffect(() => {
     let active = true;
     fetch('/api/auth/me')
       .then(res => res.json())
