@@ -11,7 +11,7 @@ import httpx
 
 logger = logging.getLogger("twitch-highlights-groq")
 
-GROQ_MODEL = os.getenv("GROQ_MODEL", "whisper-large-v3-turbo")
+GROQ_MODEL = (os.getenv("GROQ_MODEL") or "").strip() or "whisper-large-v3-turbo"
 GROQ_KEY_COOLDOWN_SECONDS = 110 * 60
 MAX_FILE_BYTES = 24_000_000
 HOURLY_AUDIO_BUDGET = 6600
