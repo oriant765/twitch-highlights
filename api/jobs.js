@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto';
+
 export default async function handler(req, res) {
   const worker = process.env.WORKER_API_URL;
   const secret = process.env.WORKER_API_SECRET;
@@ -44,6 +46,17 @@ export default async function handler(req, res) {
   }
 
   if (req.method === 'GET') {
+    if (req.query?.upload === '1') {
+      const expires = Math.floor(Date.now() / 1000) + 900;
+      const signature = createHmac('sha256', secret)
+        .update(`mp4-upload:${effectiveClientKey}:${expires}`)
+        .digest('hex');
+      return res.status(200).json({
+        upload_url: new URL('/jobs/upload', worker).toString(),
+        expires,
+        signature
+      });
+    }
     const path = req.query?.list === '1' ? '/jobs' : (typeof req.query?.id === 'string' ? '/jobs/' + req.query.id : '');
     if (!path || (path !== '/jobs' && !/^[0-9a-f-]{36}$/i.test(req.query.id))) {
       return res.status(400).json({ error: 'Укажи корректный ID задачи или запроси список проектов' });
