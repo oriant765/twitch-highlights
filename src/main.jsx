@@ -223,6 +223,7 @@ function App() {
       setMessage('Задача создана на сервере. Можно закрыть сайт — обработка продолжится.');
       setUrl('');
       await loadJobs();
+      await loadCreditBalance();
     } catch (err) {
       setStatus('error');
       setMessage(err.message || 'Сервис временно недоступен.');
@@ -275,6 +276,7 @@ function App() {
       setMessage('MP4 загружен. Обработка запущена на сервере — можно закрыть сайт.');
       setUploadProgress('');
       await loadJobs();
+      await loadCreditBalance();
     } catch (err) {
       setStatus('error');
       setMessage(err.message || 'Не удалось загрузить MP4.');
@@ -343,6 +345,7 @@ function App() {
       if (!res.ok) throw new Error(data.detail || data.error || 'Не удалось запустить нарезку');
       setSegmentMessage('Задача создана. Gemini ищет естественные переходы между моментами.');
       await loadSegmentJobs();
+      await loadCreditBalance();
     } catch (err) {
       setSegmentMessage(err.message || 'Сервис временно недоступен.');
     } finally {
