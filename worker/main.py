@@ -1283,6 +1283,8 @@ async def upload_mp4_job(
     x_upload_expires: str = Header(default=""),
     x_upload_signature: str = Header(default="")
 ):
+    logger.info("MP4 upload request received: filename=%s content_type=%s worker=%s",
+                file.filename, file.content_type, WORKER_ID)
     if not WORKER_API_SECRET:
         raise HTTPException(status_code=503, detail="Upload signing is not configured")
     try:
