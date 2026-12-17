@@ -1263,6 +1263,15 @@ def ensure_schema():
             ADD COLUMN IF NOT EXISTS gemini_total_segments integer NOT NULL DEFAULT 0,
             ADD COLUMN IF NOT EXISTS worker_id text,
             ADD COLUMN IF NOT EXISTS user_id uuid REFERENCES twitch_highlights.users(id)""")
+        # Link existing account-owned jobs so segmentation can charge the correct wallet.
+        for account_id, client_key in conn.execute(
+            "SELECT id, client_key FROM twitch_highlights.users"
+        ).fetchall():
+            conn.execute(
+                """UPDATE twitch_highlights.jobs SET user_id = %s
+                   WHERE user_id IS NULL AND client_key_hash = %s""",
+                (account_id, hashlib.sha256(str(client_key).encode()).hexdigest())
+            )
         conn.execute("""CREATE INDEX IF NOT EXISTS jobs_worker_active_idx
             ON twitch_highlights.jobs (worker_id, status, created_at DESC)""")
         conn.execute("""CREATE TABLE IF NOT EXISTS twitch_highlights.segment_jobs (
