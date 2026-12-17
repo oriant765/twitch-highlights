@@ -375,7 +375,6 @@ function App() {
           <span>ИЛИ</span>
           <input ref={fileInputRef} className="file-input" type="file" accept=".mp4,video/mp4" onChange={e=>uploadMp4(e.target.files?.[0])}/>
           <button type="button" className="upload-button" disabled={uploadingFile || status==='loading'} onClick={()=>fileInputRef.current?.click()}><span>↑</span> {uploadingFile ? 'ЗАГРУЖАЕМ MP4…' : 'ЗАГРУЗИТЬ СВОЙ MP4'}</button>
-          <small>Только MP4 · файл отправляется напрямую на сервер</small>
         </div>
         <div className="options">
           <div className="option"><label>КАЧЕСТВО</label><select value={quality} onChange={e=>setQuality(e.target.value)}><option>1080p</option><option>720p</option><option>480p</option></select><small>Выходной MP4</small></div>
@@ -414,7 +413,7 @@ function App() {
       <div className="history-head"><div><span className="step">03</span><h2>Мои проекты</h2></div><span className="history-count">{activeCount} В РАБОТЕ · {jobs.length} ВСЕГО</span></div>
       {loadingHistory ? <div className="empty">Загружаем сохранённые проекты…</div> : jobs.length === 0 ? <div className="empty">Пока нет проектов. Создай первую нарезку — она появится здесь и останется доступна при следующем посещении.</div> :
         <div className="job-list">{jobs.map(job => <article className="job-card" key={job.id}>
-          <div className="job-top"><div><strong>{job.stream_title || job.streamer_name || 'Twitch VOD'}</strong><small>{formatDate(job.created_at)}</small></div><span className={'status-pill '+job.status}>{statusLabels[job.status] || job.status}</span></div>
+          <div className="job-top"><div><strong>{job.stream_title || job.streamer_name || 'Twitch VOD'}</strong><small>{formatDate(job.created_at)}</small></div><span className={'status-pill '+(job.status === 'completed' && !job.download_url ? 'expired' : job.status)}>{job.status === 'completed' && !job.download_url ? 'Срок хранения истёк' : (statusLabels[job.status] || job.status)}</span></div>
           <div className="job-meta"><span>Цель: {job.target_percent}%</span><span>{job.quality}</span><span>Исходник: {formatDuration(job.source_duration_seconds)}</span><span>Итог: {formatDuration(job.output_duration_seconds)}</span></div>
           {job.status === 'completed' && !job.download_url && <p className="job-retention">Срок хранения готового видео истёк — файл удалён из хранилища.</p>}
           {['analyzing', 'waiting_transcription'].includes(job.status) && <div className="processing-counters"><div className="counter-row"><span>GROQ · РАСПОЗНАВАНИЕ РЕЧИ</span><strong>{job.groq_completed_chunks || 0} / {job.groq_total_chunks || 0} фрагментов</strong></div><div className="counter-row"><span>GEMINI · АНАЛИЗ ВИДЕО</span><strong>{job.gemini_completed_segments || 0} / {job.gemini_total_segments || 0} сегментов</strong></div></div>}
