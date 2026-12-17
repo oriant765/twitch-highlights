@@ -245,17 +245,32 @@ function App() {
       const body = new FormData();
       body.append('file', file, file.name);
       body.append('quality', quality);
-      const response = await fetch(authData.upload_url, {
-        method: 'POST',
-        headers: {
-          'x-client-key': clientKey,
-          'x-upload-expires': String(authData.expires),
-          'x-upload-signature': authData.signature
-        },
-        body
+      if (!authData.client_key) throw new Error('Не удалось определить ключ аккаунта для загрузки. Обнови страницу и войди снова.');
+      const data = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', authData.upload_url);
+        xhr.setRequestHeader('x-client-key', authData.client_key);
+        xhr.setRequestHeader('x-upload-expires', String(authData.expires));
+        xhr.setRequestHeader('x-upload-signature', authData.signature);
+        xhr.upload.onprogress = event => {
+          if (event.lengthComputable) {
+            const percent = Math.round((event.loaded / event.total) * 100);
+            setUploadProgress(`Загружено ${percent}%`);
+          } else {
+            setUploadProgress('Отправляем MP4 на сервер…');
+          }
+        };
+        xhr.onload = () => {
+          let result = {};
+          try { result = JSON.parse(xhr.responseText || '{}'); } catch {}
+          if (xhr.status >= 200 && xhr.status < 300) resolve(result);
+          else reject(new Error(result.detail || result.error || `Ошибка загрузки: HTTP ${xhr.status}`));
+        };
+        xhr.onerror = () => reject(new Error('Не удалось связаться с сервером загрузки. Проверь подключение или попробуй файл меньшего размера.'));
+        xhr.ontimeout = () => reject(new Error('Сервер слишком долго принимал MP4. Попробуй загрузить файл ещё раз.'));
+        xhr.timeout = 30 * 60 * 1000;
+        xhr.send(body);
       });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.detail || data.error || 'Не удалось загрузить MP4.');
       setStatus('processing');
       setMessage('MP4 загружен. Обработка запущена на сервере — можно закрыть сайт.');
       setUploadProgress('');
