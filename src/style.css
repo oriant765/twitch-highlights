@@ -158,3 +158,14 @@ body[data-theme="light"] .modal-footnote{color:#829894}
 body[data-theme="light"] .account-modal .notice.error{background:#fff0ee;color:#a34439}
 body[data-theme="light"] .account-modal .notice.success{background:#eaf8ef;color:#237447}
 body[data-theme="light"] .account-modal .notice.processing{background:#eaf7f5;color:#187f78}
+
+.upload-alternative{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:15px}
+.upload-alternative>span{font:10px 'DM Mono',monospace;color:#62697c}
+.upload-alternative small{font-size:9px;color:#62697c;letter-spacing:0}
+.file-input{display:none}
+.upload-button{height:38px;padding:0 14px;border:1px solid #a78bfa66;border-radius:7px;background:#a78bfa12;color:#c4b5fd;font:700 10px 'DM Mono';letter-spacing:.5px;cursor:pointer}
+.upload-button:hover{background:#a78bfa25}
+.upload-button:disabled{opacity:.55;cursor:wait}
+.upload-button span{font-size:15px;margin-right:5px}
+body[data-theme="light"] .upload-button{border-color:#2aa99d66;background:#2aa99d0d;color:#187f78}
+@media(max-width:520px){.upload-alternative{gap:10px}.upload-alternative small{width:100%;margin-left:30px}}
