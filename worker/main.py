@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse, urlencode
@@ -26,6 +27,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
 from groq_pipeline import prepare_groq_chunks, transcribe_pending_chunks
 from gemini_video_pipeline import analyze_video, GeminiKeysExhausted
+from segment_pipeline import create_segments
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("twitch-highlights-worker")
@@ -79,9 +81,63 @@ def require_secret(value: str):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 def client_hash(value: str) -> str:
-    if not value or len(value) != 36:
-        raise HTTPException(status_code=401, detail="Client key required")
+    try:
+        uuid.UUID(value)
+    except (TypeError, ValueError, AttributeError):
+        raise HTTPException(status_code=401, detail="Valid client key required")
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def reserve_user_credit(conn, user_id, credit_type: str, reason: str, reference_id: str):
+    columns = {"highlights": "credits_highlights", "segments": "credits_segments"}
+    column = columns.get(credit_type)
+    if not column:
+        raise ValueError("Unsupported credit type")
+    inserted = conn.execute(
+        """INSERT INTO twitch_highlights.credit_ledger
+           (user_id, credit_type, amount, reason, reference_id)
+           VALUES (%s, %s, -1, %s, %s)
+           ON CONFLICT DO NOTHING RETURNING id""",
+        (user_id, credit_type, reason, reference_id)
+    ).fetchone()
+    if not inserted:
+        return
+    updated = conn.execute(
+        f"""UPDATE twitch_highlights.users
+            SET {column} = {column} - 1, updated_at = now()
+            WHERE id = %s AND {column} > 0 RETURNING id""",
+        (user_id,)
+    ).fetchone()
+    if not updated:
+        raise HTTPException(status_code=402, detail="Недостаточно кредитов. Пополни баланс в окне аккаунта.")
+
+
+def refund_user_credit(conn, user_id, credit_type: str, debit_reason: str,
+                       refund_reason: str, reference_id: str):
+    columns = {"highlights": "credits_highlights", "segments": "credits_segments"}
+    column = columns.get(credit_type)
+    if not user_id or not column:
+        return
+    debit = conn.execute(
+        """SELECT 1 FROM twitch_highlights.credit_ledger
+           WHERE user_id = %s AND credit_type = %s AND reason = %s
+             AND reference_id = %s AND amount = -1""",
+        (user_id, credit_type, debit_reason, reference_id)
+    ).fetchone()
+    if not debit:
+        return
+    inserted = conn.execute(
+        """INSERT INTO twitch_highlights.credit_ledger
+           (user_id, credit_type, amount, reason, reference_id)
+           VALUES (%s, %s, 1, %s, %s)
+           ON CONFLICT DO NOTHING RETURNING id""",
+        (user_id, credit_type, refund_reason, reference_id)
+    ).fetchone()
+    if inserted:
+        conn.execute(
+            f"UPDATE twitch_highlights.users SET {column} = {column} + 1, updated_at = now() WHERE id = %s",
+            (user_id,)
+        )
 
 
 def auth_token_hash(token: str) -> str:
@@ -536,8 +592,10 @@ def auth_session(
             account_hash = client_hash(user["client_key"])
             with db() as conn:
                 conn.execute(
-                    "UPDATE twitch_highlights.jobs SET client_key_hash = %s WHERE client_key_hash = %s",
-                    (account_hash, guest_hash)
+                    """UPDATE twitch_highlights.jobs
+                       SET client_key_hash = %s, user_id = COALESCE(user_id, %s)
+                       WHERE client_key_hash = %s""",
+                    (account_hash, user["id"], guest_hash)
                 )
         except HTTPException:
             pass
@@ -587,7 +645,18 @@ def set_job(job_id, status, **fields):
     if status == "completed":
         assignments.append("completed_at = COALESCE(completed_at, now())")
     with db() as conn:
-        conn.execute(f"UPDATE twitch_highlights.jobs SET {', '.join(assignments)} WHERE id = %s", values)
+        user_row = None
+        if status == "failed":
+            user_row = conn.execute(
+                "SELECT user_id FROM twitch_highlights.jobs WHERE id = %s FOR UPDATE",
+                (job_id,)
+            ).fetchone()
+        conn.execute(
+            f"UPDATE twitch_highlights.jobs SET {', '.join(assignments)} WHERE id = %s",
+            values
+        )
+        if user_row and user_row[0]:
+            refund_user_credit(conn, user_row[0], "highlights", "job_start", "job_refund", str(job_id))
 
 
 def schedule_gemini_retry(job_id: str, error: Exception):
@@ -1192,9 +1261,19 @@ def ensure_schema():
             ADD COLUMN IF NOT EXISTS output_deleted_at timestamptz,
             ADD COLUMN IF NOT EXISTS gemini_completed_segments integer NOT NULL DEFAULT 0,
             ADD COLUMN IF NOT EXISTS gemini_total_segments integer NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS worker_id text""")
+            ADD COLUMN IF NOT EXISTS worker_id text,
+            ADD COLUMN IF NOT EXISTS user_id uuid REFERENCES twitch_highlights.users(id)""")
         conn.execute("""CREATE INDEX IF NOT EXISTS jobs_worker_active_idx
             ON twitch_highlights.jobs (worker_id, status, created_at DESC)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS twitch_highlights.segment_jobs (
+            id uuid PRIMARY KEY,
+            source_job_id uuid NOT NULL REFERENCES twitch_highlights.jobs(id) ON DELETE CASCADE,
+            status text NOT NULL DEFAULT 'queued',
+            segments jsonb NOT NULL DEFAULT '[]'::jsonb,
+            error_message text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        )""")
         conn.execute("""UPDATE twitch_highlights.jobs
             SET completed_at = updated_at
             WHERE status = 'completed' AND completed_at IS NULL""")
@@ -1323,11 +1402,19 @@ async def upload_mp4_job(
         if len(header) < 12 or header[4:8] != b"ftyp":
             raise HTTPException(status_code=400, detail="The selected file is not a valid MP4 container")
         with db() as conn:
+            account = conn.execute(
+                "SELECT id FROM twitch_highlights.users WHERE client_key = %s",
+                (uuid.UUID(x_client_key),)
+            ).fetchone()
+            user_id = account[0] if account else None
+            if user_id:
+                reserve_user_credit(conn, user_id, "highlights", "job_start", job_id)
             conn.execute(
                 """INSERT INTO twitch_highlights.jobs
-                   (id, vod_url, twitch_video_id, status, target_percent, quality, client_key_hash, worker_id)
-                   VALUES (%s, %s, %s, 'starting', 30, %s, %s, 'primary')""",
-                (job_id, f"upload://{job_id}", job_id, quality, owner_hash)
+                   (id, vod_url, twitch_video_id, status, target_percent, quality,
+                    client_key_hash, worker_id, user_id)
+                   VALUES (%s, %s, %s, 'starting', 30, %s, %s, 'primary', %s)""",
+                (job_id, f"upload://{job_id}", job_id, quality, owner_hash, user_id)
             )
         background.add_task(process_job, job_id, f"upload://{job_id}", 30, quality, str(staged_path))
         return {"id": job_id, "status": "queued", "target_percent": 30, "worker": "primary"}
@@ -1374,13 +1461,23 @@ def create_job(payload: JobRequest, background: BackgroundTasks,
                     assigned_worker = "secondary"
 
             initial_status = "queued" if assigned_worker == "secondary" else "starting"
+            account = conn.execute(
+                "SELECT id FROM twitch_highlights.users WHERE client_key = %s",
+                (uuid.UUID(x_client_key),)
+            ).fetchone()
+            user_id = account[0] if account else None
+            if user_id:
+                reserve_user_credit(conn, user_id, "highlights", "job_start", job_id)
             conn.execute(
                 """INSERT INTO twitch_highlights.jobs
-                   (id, vod_url, twitch_video_id, status, target_percent, quality, client_key_hash, worker_id)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                   (id, vod_url, twitch_video_id, status, target_percent, quality,
+                    client_key_hash, worker_id, user_id)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (job_id, str(payload.vod_url), video_id, initial_status,
-                 payload.target_percent, payload.quality, owner_hash, assigned_worker)
+                 payload.target_percent, payload.quality, owner_hash, assigned_worker, user_id)
             )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Could not create job: {str(exc)[:300]}")
 
@@ -1419,6 +1516,92 @@ def create_job(payload: JobRequest, background: BackgroundTasks,
 
     return {"id": job_id, "status": "queued", "target_percent": payload.target_percent,
             "worker": assigned_worker}
+
+def process_segment_job(segment_job_id: str, source_job_id: str):
+    stop = threading.Event()
+    heartbeat = threading.Thread(target=keep_worker_awake, args=(stop,), daemon=True)
+    heartbeat.start()
+    try:
+        with db() as conn:
+            row = conn.execute(
+                """SELECT output_storage_uri, output_duration_seconds, stream_title
+                   FROM twitch_highlights.jobs WHERE id = %s AND status = 'completed'""",
+                (source_job_id,)
+            ).fetchone()
+        if not row or not row[0]:
+            raise RuntimeError("Исходное готовое видео не найдено или срок его хранения истёк")
+        source_uri, duration, title = row
+        with db() as conn:
+            conn.execute(
+                "UPDATE twitch_highlights.segment_jobs SET status='analyzing', updated_at=now() WHERE id=%s",
+                (segment_job_id,)
+            )
+        with tempfile.TemporaryDirectory(prefix=f"th-segments-{segment_job_id[:8]}-") as tmp:
+            folder = Path(tmp)
+            source = folder / "highlights-source.mp4"
+            download_from_hf(source_uri, source)
+            segments = create_segments(source, int(duration), folder)
+            results = []
+            for index, segment in enumerate(segments, 1):
+                uri = f"hf://buckets/{HF_BUCKET}/segments/{segment_job_id}/segment-{index:03d}.mp4"
+                upload_to_hf(segment["path"], uri)
+                results.append({
+                    "index": index, "storage_uri": uri,
+                    "start_seconds": segment["start"], "end_seconds": segment["end"],
+                    "duration_seconds": segment["duration_seconds"],
+                    "reason": segment["reason"],
+                    "boundary_confidence": segment.get("boundary_confidence", 1.0)
+                })
+            with db() as conn:
+                conn.execute(
+                    """UPDATE twitch_highlights.segment_jobs
+                       SET status='completed', segments=%s, error_message=NULL, updated_at=now()
+                       WHERE id=%s""",
+                    (json.dumps(results, ensure_ascii=False), segment_job_id)
+                )
+    except Exception as exc:
+        logger.exception("Segment job %s failed", segment_job_id)
+        try:
+            with db() as conn:
+                owner = conn.execute(
+                    """SELECT j.user_id
+                       FROM twitch_highlights.segment_jobs sj
+                       JOIN twitch_highlights.jobs j ON j.id = sj.source_job_id
+                       WHERE sj.id = %s""",
+                    (segment_job_id,)
+                ).fetchone()
+                if owner and owner[0]:
+                    refund_user_credit(conn, owner[0], "segments", "segment_job_start",
+                                       "segment_job_refund", str(segment_job_id))
+                conn.execute(
+                    """UPDATE twitch_highlights.segment_jobs
+                       SET status='failed', error_message=%s, updated_at=now()
+                       WHERE id=%s""",
+                    (str(exc)[:4000], segment_job_id)
+                )
+        except Exception:
+            logger.exception("Could not save segment job failure")
+    finally:
+        stop.set()
+        heartbeat.join(timeout=6)
+
+
+def make_segment_zip_url(segment_job_id: str) -> str:
+    expires = int(time.time()) + 7200
+    payload = f"{segment_job_id}:zip:{expires}"
+    signature = hmac.new(WORKER_API_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "twitch-highlights-worker-production.up.railway.app")
+    return f"https://{domain}/segment-zip/{segment_job_id}?expires={expires}&sig={signature}"
+
+
+def make_segment_download_url(segment_job_id: str, index: int) -> str:
+    expires = int(time.time()) + 7200
+    payload = f"{segment_job_id}:{index}:{expires}"
+    signature = hmac.new(WORKER_API_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "twitch-highlights-worker-production.up.railway.app")
+    return f"https://{domain}/segment-download/{segment_job_id}/{index}?expires={expires}&sig={signature}"
+
+
 
 def make_download_url(job_id: str) -> str:
     expires = int(time.time()) + 7200
@@ -1528,6 +1711,131 @@ def get_job(job_id: str, x_worker_secret: str = Header(default=""), x_client_key
         raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Could not read job: {str(exc)[:300]}")
+
+
+@app.post("/segment-jobs", status_code=202)
+def create_segment_job(payload: dict, background: BackgroundTasks,
+                       x_worker_secret: str = Header(default=""),
+                       x_client_key: str = Header(default="")):
+    require_secret(x_worker_secret)
+    owner_hash = client_hash(x_client_key)
+    try:
+        source_job_id = str(uuid.UUID(str(payload.get("source_job_id", ""))))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Некорректный ID исходного проекта")
+    with db() as conn:
+        source = conn.execute(
+            """SELECT status, output_storage_uri, output_duration_seconds, user_id
+               FROM twitch_highlights.jobs WHERE id=%s AND client_key_hash=%s
+               FOR UPDATE""",
+            (source_job_id, owner_hash)
+        ).fetchone()
+        if not source or source[0] != "completed" or not source[1] or not source[2]:
+            raise HTTPException(status_code=409, detail="Выбери проект с готовым видео, доступным в хранилище")
+        segment_id = str(uuid.uuid4())
+        if source[3]:
+            reserve_user_credit(conn, source[3], "segments", "segment_job_start", segment_id)
+        conn.execute(
+            "INSERT INTO twitch_highlights.segment_jobs (id, source_job_id, status) VALUES (%s,%s,'queued')",
+            (segment_id, source_job_id)
+        )
+    background.add_task(process_segment_job, segment_id, source_job_id)
+    return {"id": segment_id, "status": "queued"}
+
+
+@app.get("/segment-jobs")
+def list_segment_jobs(x_worker_secret: str = Header(default=""), x_client_key: str = Header(default="")):
+    require_secret(x_worker_secret)
+    owner_hash = client_hash(x_client_key)
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT sj.id, sj.source_job_id, sj.status, sj.segments, sj.error_message,
+                      sj.created_at, sj.updated_at, j.stream_title
+               FROM twitch_highlights.segment_jobs sj
+               JOIN twitch_highlights.jobs j ON j.id=sj.source_job_id
+               WHERE j.client_key_hash=%s
+               ORDER BY sj.created_at DESC LIMIT 100""",
+            (owner_hash,)
+        ).fetchall()
+    return {"segment_jobs": [{
+        "id": str(r[0]), "source_job_id": str(r[1]), "status": r[2],
+        "segments": [
+            {**item, "download_url": make_segment_download_url(str(r[0]), int(item["index"]))}
+            for item in (r[3] or [])
+        ],
+        "error": r[4], "created_at": r[5].isoformat(), "updated_at": r[6].isoformat(),
+        "stream_title": r[7],
+        "zip_download_url": make_segment_zip_url(str(r[0])) if r[2] == "completed" and r[3] else None
+    } for r in rows]}
+
+
+@app.get("/segment-zip/{segment_job_id}")
+def download_segment_zip(segment_job_id: str, expires: int, sig: str):
+    now = int(time.time())
+    payload = f"{segment_job_id}:zip:{expires}"
+    expected = hmac.new(WORKER_API_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    if expires < now or expires > now + 7200 or not hmac.compare_digest(expected, sig):
+        raise HTTPException(status_code=403, detail="Invalid or expired download link")
+    with db() as conn:
+        row = conn.execute(
+            "SELECT segments FROM twitch_highlights.segment_jobs WHERE id=%s AND status='completed'",
+            (segment_job_id,)
+        ).fetchone()
+    if not row or not row[0]:
+        raise HTTPException(status_code=404, detail="Segments not found")
+    temp_dir = tempfile.mkdtemp(prefix="oriant-segment-zip-")
+    archive_path = os.path.join(temp_dir, f"oriant-segments-{segment_job_id[:8]}.zip")
+    try:
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as archive:
+            for item in sorted(row[0], key=lambda x: int(x.get("index", 0))):
+                index = int(item.get("index", 0))
+                if not index or not item.get("storage_uri"):
+                    raise RuntimeError("В списке сегментов обнаружена неполная запись")
+                local_path = os.path.join(temp_dir, f"segment-{index:03d}.mp4")
+                download_from_hf(item["storage_uri"], Path(local_path))
+                archive.write(local_path, arcname=f"segment-{index:03d}.mp4")
+        return FileResponse(
+            archive_path, media_type="application/zip",
+            filename=f"oriant-segments-{segment_job_id[:8]}.zip",
+            background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True)
+        )
+    except Exception as exc:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        logger.exception("Could not assemble segment ZIP for %s", segment_job_id)
+        raise HTTPException(status_code=502, detail=f"Не удалось собрать ZIP-архив: {str(exc)[:300]}")
+
+
+@app.get("/segment-download/{segment_job_id}/{index}")
+def download_segment(segment_job_id: str, index: int, expires: int, sig: str):
+    now = int(time.time())
+    payload = f"{segment_job_id}:{index}:{expires}"
+    expected = hmac.new(WORKER_API_SECRET.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    if expires < now or expires > now + 7200 or not hmac.compare_digest(expected, sig):
+        raise HTTPException(status_code=403, detail="Invalid or expired download link")
+    with db() as conn:
+        row = conn.execute(
+            "SELECT segments FROM twitch_highlights.segment_jobs WHERE id=%s AND status='completed'",
+            (segment_job_id,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Segments not found")
+    item = next((x for x in (row[0] or []) if int(x.get("index", -1)) == index), None)
+    if not item:
+        raise HTTPException(status_code=404, detail="Segment not found")
+    fd, local_path = tempfile.mkstemp(prefix="oriant-segment-", suffix=".mp4")
+    os.close(fd)
+    os.unlink(local_path)
+    try:
+        download_from_hf(item["storage_uri"], Path(local_path))
+        return FileResponse(local_path, media_type="video/mp4",
+            filename=f"oriant-segment-{index:03d}.mp4",
+            background=BackgroundTask(os.remove, local_path))
+    except Exception as exc:
+        try:
+            os.remove(local_path)
+        except OSError:
+            pass
+        raise HTTPException(status_code=502, detail=f"Could not retrieve segment: {str(exc)[:300]}")
 
 
 @app.get("/download/{job_id}")
