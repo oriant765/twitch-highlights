@@ -6,3 +6,4 @@ yt-dlp>=2025.1.15
 huggingface_hub[cli]>=1.0.0
 httpx==0.28.1
 google-genai>=1.55.0
+python-multipart>=0.0.20\n
