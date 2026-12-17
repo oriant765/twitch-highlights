@@ -54,7 +54,8 @@ export default async function handler(req, res) {
       return res.status(200).json({
         upload_url: new URL('/jobs/upload', worker).toString(),
         expires,
-        signature
+        signature,
+        client_key: effectiveClientKey
       });
     }
     const path = req.query?.list === '1' ? '/jobs' : (typeof req.query?.id === 'string' ? '/jobs/' + req.query.id : '');
