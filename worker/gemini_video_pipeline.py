@@ -11,7 +11,7 @@ from google import genai
 from google.genai import types
 
 logger = logging.getLogger("twitch-highlights-gemini")
-MODEL = os.getenv("GEMINI_VIDEO_MODEL", "gemini-3.8-flash")
+MODEL = (os.getenv("GEMINI_VIDEO_MODEL") or "").strip() or "gemini-3.8-flash"
 CHUNK_SECONDS = 10 * 60
 VIDEO_FPS = 1
 MAX_UPLOAD_WAIT_SECONDS = 20 * 60
