@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 
@@ -25,6 +25,9 @@ function getClientKey() {
 function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem('oriant-twitch-theme') || 'dark');
   const [url, setUrl] = useState('');
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState('');
+  const fileInputRef = useRef(null);
   const [quality, setQuality] = useState('1080p');
   const [status, setStatus] = useState('idle');
   const [message, setMessage] = useState('');
@@ -226,6 +229,47 @@ function App() {
     }
   }
 
+  async function uploadMp4(file) {
+    if (!file) return;
+    setMessage('');
+    setUploadProgress('');
+    if (!/\.mp4$/i.test(file.name) || (file.type && file.type !== 'video/mp4' && file.type !== 'application/octet-stream')) {
+      setStatus('error'); setMessage('Выбери видеофайл в формате MP4.'); return;
+    }
+    setUploadingFile(true);
+    setStatus('loading');
+    try {
+      const auth = await fetch('/api/jobs?upload=1', { headers: { 'x-client-key': clientKey } });
+      const authData = await auth.json().catch(() => ({}));
+      if (!auth.ok) throw new Error(authData.error || 'Не удалось подготовить безопасную загрузку.');
+      const body = new FormData();
+      body.append('file', file, file.name);
+      body.append('quality', quality);
+      const response = await fetch(authData.upload_url, {
+        method: 'POST',
+        headers: {
+          'x-client-key': clientKey,
+          'x-upload-expires': String(authData.expires),
+          'x-upload-signature': authData.signature
+        },
+        body
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || data.error || 'Не удалось загрузить MP4.');
+      setStatus('processing');
+      setMessage('MP4 загружен. Обработка запущена на сервере — можно закрыть сайт.');
+      setUploadProgress('');
+      await loadJobs();
+    } catch (err) {
+      setStatus('error');
+      setMessage(err.message || 'Не удалось загрузить MP4.');
+      setUploadProgress('');
+    } finally {
+      setUploadingFile(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  }
+
 
   async function loadSegmentJobs() {
     setSegmentHistoryLoading(true);
@@ -309,11 +353,17 @@ function App() {
       <form onSubmit={submit}>
         <label htmlFor="vod">ССЫЛКА НА TWITCH VOD</label>
         <div className="urlbox"><span className="twitch">▣</span><input id="vod" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://www.twitch.tv/videos/..." required/><span className="paste">VOD URL</span></div>
+        <div className="upload-alternative">
+          <span>ИЛИ</span>
+          <input ref={fileInputRef} className="file-input" type="file" accept=".mp4,video/mp4" onChange={e=>uploadMp4(e.target.files?.[0])}/>
+          <button type="button" className="upload-button" disabled={uploadingFile || status==='loading'} onClick={()=>fileInputRef.current?.click()}><span>↑</span> {uploadingFile ? 'ЗАГРУЖАЕМ MP4…' : 'ЗАГРУЗИТЬ СВОЙ MP4'}</button>
+          <small>Только MP4 · файл отправляется напрямую на сервер</small>
+        </div>
         <div className="options">
-          
           <div className="option"><label>КАЧЕСТВО</label><select value={quality} onChange={e=>setQuality(e.target.value)}><option>1080p</option><option>720p</option><option>480p</option></select><small>Выходной MP4</small></div>
         </div>
-        <button className="submit" disabled={status==='loading'}>{status==='loading'?'СОЗДАЁМ ЗАДАЧУ…':'ПОДГОТОВИТЬ НАРЕЗКУ'} <span>↗</span></button>
+        <button className="submit" disabled={status==='loading' || uploadingFile}>{status==='loading'?'СОЗДАЁМ ЗАДАЧУ…':'ПОДГОТОВИТЬ НАРЕЗКУ'} <span>↗</span></button>
+        {uploadProgress && <div className="notice processing"><strong>{uploadProgress}</strong></div>}
         {message && <div className={'notice '+(status==='error'?'error':'processing')}><strong>{message}</strong></div>}
       </form>
       <p className="disclaimer">Закрытие сайта или браузера не останавливает задачу: её выполняет worker. Продолжительность зависит от размера VOD и доступных ресурсов сервера.</p>
