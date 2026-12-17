@@ -19,7 +19,8 @@ from urllib.parse import urlparse, urlencode
 
 import psycopg
 import httpx
-from fastapi import BackgroundTasks, Cookie, FastAPI, Header, HTTPException, Response
+from fastapi import BackgroundTasks, Cookie, FastAPI, File, Form, Header, HTTPException, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
@@ -29,7 +30,13 @@ from gemini_video_pipeline import analyze_video, GeminiKeysExhausted
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("twitch-highlights-worker")
 
-app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.1")
+app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.2")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"https://([a-z0-9-]+\\.)?twitch-highlights\\.vercel\\.app|https://([a-z0-9-]+\\.)?oriant\\.ru",
+    allow_methods=["POST", "OPTIONS"],
+    allow_headers=["content-type", "x-client-key", "x-upload-expires", "x-upload-signature"],
+)
 WORKER_API_SECRET = os.getenv("WORKER_API_SECRET", "")
 WORKER_ID = os.getenv("WORKER_ID", "primary").strip().lower()
 SECONDARY_WORKER_URL = os.getenv("SECONDARY_WORKER_URL", "").rstrip("/")
@@ -43,6 +50,7 @@ HF_TOKEN = os.getenv("HF_TOKEN", "")
 HF_BUCKET = os.getenv("HF_BUCKET", "oriant765/twitch-highlights-vods")
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
 MAX_DOWNLOAD_GB = float(os.getenv("MAX_DOWNLOAD_GB", "18"))
+MAX_UPLOAD_GB = float(os.getenv("MAX_UPLOAD_GB", str(MAX_DOWNLOAD_GB)))
 QUALITY_HEIGHTS = {"1080p": 1080, "720p": 720, "480p": 480}
 HIGHLIGHT_WORDS = {
     "wow", "what", "no", "yes", "omg", "crazy", "insane", "amazing",
@@ -1032,7 +1040,7 @@ def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: 
             output_storage_uri=output_uri, error_message=None)
 
 
-def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
+def process_job(job_id: str, vod_url: str, target_percent: int, quality: str, uploaded_path: str = ""):
     job_id = str(job_id)
     stop_heartbeat = threading.Event()
     heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat,), daemon=True)
@@ -1052,9 +1060,18 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str):
         with tempfile.TemporaryDirectory(prefix=f"th-{job_id[:8]}-") as temp:
             folder = Path(temp)
             set_job(job_id, "downloading", error_message=None)
-            source = download_vod(vod_url, folder)
-            streamer_name = get_streamer_name(vod_url)
-            stream_title = get_vod_title(vod_url)
+            if uploaded_path:
+                uploaded_source = Path(uploaded_path)
+                if not uploaded_source.is_file():
+                    raise RuntimeError("Uploaded MP4 is missing from temporary storage")
+                source = folder / "source.mp4"
+                shutil.move(str(uploaded_source), str(source))
+                streamer_name = None
+                stream_title = uploaded_source.stem[:200]
+            else:
+                source = download_vod(vod_url, folder)
+                streamer_name = get_streamer_name(vod_url)
+                stream_title = get_vod_title(vod_url)
             if streamer_name or stream_title:
                 with db() as conn:
                     conn.execute(
@@ -1254,6 +1271,72 @@ def health():
         "groq_configured": bool(os.getenv("GROQ_API_KEY")),
         "gemini_configured": bool(os.getenv("GEMINI_API_KEY")),
     }
+
+@app.post("/jobs/upload", status_code=202)
+async def upload_mp4_job(
+    background: BackgroundTasks,
+    file: UploadFile = File(...),
+    quality: str = Form(default="1080p"),
+    x_client_key: str = Header(default=""),
+    x_upload_expires: str = Header(default=""),
+    x_upload_signature: str = Header(default="")
+):
+    if not WORKER_API_SECRET:
+        raise HTTPException(status_code=503, detail="Upload signing is not configured")
+    try:
+        expires = int(x_upload_expires)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Upload authorization is invalid")
+    expected = hmac.new(
+        WORKER_API_SECRET.encode(),
+        f"mp4-upload:{x_client_key}:{expires}".encode(),
+        hashlib.sha256
+    ).hexdigest()
+    if expires < int(time.time()) or expires > int(time.time()) + 960 or not hmac.compare_digest(expected, x_upload_signature):
+        raise HTTPException(status_code=401, detail="Upload authorization expired. Refresh the page and try again.")
+    owner_hash = client_hash(x_client_key)
+    if quality not in QUALITY_HEIGHTS:
+        raise HTTPException(status_code=400, detail="quality must be 1080p, 720p or 480p")
+    if not file.filename or Path(file.filename).suffix.lower() != ".mp4":
+        raise HTTPException(status_code=400, detail="Upload an MP4 file")
+    if file.content_type not in {"video/mp4", "application/octet-stream"}:
+        raise HTTPException(status_code=400, detail="Unsupported video content type")
+    if not DATABASE_URL or not HF_TOKEN:
+        raise HTTPException(status_code=503, detail="Worker storage/database credentials are missing")
+
+    job_id = str(uuid.uuid4())
+    staged_path = Path(tempfile.gettempdir()) / f"oriant-upload-{job_id}.mp4"
+    total = 0
+    try:
+        with staged_path.open("wb") as target:
+            while chunk := await file.read(8 * 1024 * 1024):
+                total += len(chunk)
+                if total > MAX_UPLOAD_GB * 1024**3:
+                    raise HTTPException(status_code=413, detail=f"MP4 exceeds the {MAX_UPLOAD_GB:g} GB upload limit")
+                target.write(chunk)
+        with staged_path.open("rb") as uploaded:
+            header = uploaded.read(12)
+        if len(header) < 12 or header[4:8] != b"ftyp":
+            raise HTTPException(status_code=400, detail="The selected file is not a valid MP4 container")
+        with db() as conn:
+            conn.execute(
+                """INSERT INTO twitch_highlights.jobs
+                   (id, vod_url, twitch_video_id, status, target_percent, quality, client_key_hash, worker_id)
+                   VALUES (%s, %s, %s, 'starting', 30, %s, %s, 'primary')""",
+                (job_id, f"upload://{job_id}", job_id, quality, owner_hash)
+            )
+        background.add_task(process_job, job_id, f"upload://{job_id}", 30, quality, str(staged_path))
+        return {"id": job_id, "status": "queued", "target_percent": 30, "worker": "primary"}
+    except HTTPException:
+        staged_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        staged_path.unlink(missing_ok=True)
+        logger.exception("Could not accept uploaded MP4")
+        raise HTTPException(status_code=503, detail=f"Could not create upload job: {str(exc)[:300]}")
+    finally:
+        await file.close()
+
 
 @app.post("/jobs", status_code=202)
 def create_job(payload: JobRequest, background: BackgroundTasks,
