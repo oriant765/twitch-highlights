@@ -33,7 +33,7 @@ logger = logging.getLogger("twitch-highlights-worker")
 app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.2")
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"https://[a-z0-9-]+\\.vercel\\.app",
+    allow_origin_regex=r"https://[a-z0-9-]+\.vercel\.app",
     allow_methods=["POST", "OPTIONS"],
     allow_headers=["content-type", "x-client-key", "x-upload-expires", "x-upload-signature"],
 )
