@@ -33,7 +33,7 @@ logger = logging.getLogger("twitch-highlights-worker")
 app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.2")
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"https://([a-z0-9-]+\\.)?twitch-highlights\\.vercel\\.app|https://([a-z0-9-]+\\.)?oriant\\.ru",
+    allow_origin_regex=r"https://[a-z0-9-]+\\.vercel\\.app",
     allow_methods=["POST", "OPTIONS"],
     allow_headers=["content-type", "x-client-key", "x-upload-expires", "x-upload-signature"],
 )
@@ -1109,6 +1109,8 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str, up
         heartbeat.join(timeout=6)
         if heartbeat.is_alive():
             logger.warning("Keepalive thread for job %s did not stop within 6 seconds", job_id)
+        if uploaded_path:
+            Path(uploaded_path).unlink(missing_ok=True)
 
 
 def resume_job(job_id: str):
