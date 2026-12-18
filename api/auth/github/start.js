@@ -8,8 +8,10 @@ export default async function handler(req, res) {
   }
   try {
     const incoming = new URL(req.url, 'https://oriant.invalid');
-    const target = new URL('/auth/github/start', worker);
-    target.search = incoming.search;
+    const useSso = incoming.searchParams.get('sso') === '1';
+    const target = new URL(useSso ? '/auth/sso/start' : '/auth/github/start', worker);
+    if (useSso) target.searchParams.set('return_to', incoming.searchParams.get('return_to') || '');
+    else target.search = incoming.search;
     const headers = { 'x-worker-secret': secret };
     if (req.headers.cookie) headers.cookie = req.headers.cookie;
     const upstream = await fetch(target, { method: req.method, headers, redirect: 'manual' });
