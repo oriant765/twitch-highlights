@@ -189,7 +189,7 @@ def auth_sso_start(
     x_worker_secret: str = Header(default="")
 ):
     require_secret(x_worker_secret)
-    allowed_return = "https://chess-highlights-oriant765.vercel.app/api/auth/callback"
+    allowed_return = "https://chess-highlights-brown.vercel.app/api/auth/callback"
     if return_to != allowed_return:
         raise HTTPException(status_code=400, detail="Invalid SSO return URL")
     user = get_session_user(oriant_session)
@@ -332,7 +332,7 @@ def auth_github_callback(
                    VALUES (%s, %s, now() + interval '30 days')""",
                 (user[0], auth_token_hash(session_token))
             )
-        sso_return = "https://chess-highlights-oriant765.vercel.app/api/auth/callback"
+        sso_return = "https://chess-highlights-brown.vercel.app/api/auth/callback"
         if oriant_sso_return == sso_return:
             sso_code = secrets.token_urlsafe(32)
             with db() as conn:
