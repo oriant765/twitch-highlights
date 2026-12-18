@@ -23,7 +23,7 @@ function getClientKey() {
 }
 
 function App() {
-  const [theme, setTheme] = useState(() => localStorage.getItem('oriant-twitch-theme') || 'dark');
+  const [theme, setTheme] = useState(() => localStorage.getItem('oriant-twitch-theme') || 'light');
   const [url, setUrl] = useState('');
   const [uploadingFile, setUploadingFile] = useState(false);
   const [uploadProgress, setUploadProgress] = useState('');
