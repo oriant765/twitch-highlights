@@ -182,6 +182,77 @@ def get_session_user(token: str):
     }
 
 
+@app.get("/auth/sso/start")
+def auth_sso_start(
+    return_to: str = "",
+    oriant_session: str = Cookie(default=""),
+    x_worker_secret: str = Header(default="")
+):
+    require_secret(x_worker_secret)
+    allowed_return = "https://chess-highlights-oriant765.vercel.app/api/auth/callback"
+    if return_to != allowed_return:
+        raise HTTPException(status_code=400, detail="Invalid SSO return URL")
+    user = get_session_user(oriant_session)
+    if user:
+        code = secrets.token_urlsafe(32)
+        with db() as conn:
+            conn.execute(
+                """INSERT INTO twitch_highlights.sso_codes (token_hash, user_id, expires_at)
+                   VALUES (%s, %s, now() + interval '2 minutes')""",
+                (auth_token_hash(code), user["id"])
+            )
+        return RedirectResponse(f"{return_to}?code={code}", status_code=302)
+
+    if not GITHUB_CLIENT_ID or not GITHUB_CLIENT_SECRET:
+        raise HTTPException(status_code=503, detail="GitHub OAuth is not configured")
+    state = secrets.token_urlsafe(32)
+    query = urlencode({
+        "client_id": GITHUB_CLIENT_ID,
+        "redirect_uri": f"{APP_BASE_URL}/api/auth/callback",
+        "scope": "read:user user:email",
+        "state": state,
+        "allow_signup": "true"
+    })
+    response = RedirectResponse(f"https://github.com/login/oauth/authorize?{query}", status_code=302)
+    response.set_cookie(
+        AUTH_STATE_COOKIE, state, max_age=600, httponly=True, secure=True,
+        samesite="lax", path="/api/auth"
+    )
+    response.set_cookie(
+        "oriant_sso_return", return_to, max_age=600, httponly=True, secure=True,
+        samesite="lax", path="/api/auth"
+    )
+    return response
+
+
+@app.post("/auth/sso/redeem")
+def auth_sso_redeem(payload: dict, x_worker_secret: str = Header(default="")):
+    require_secret(x_worker_secret)
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if not isinstance(code, str) or len(code) < 32 or len(code) > 256:
+        raise HTTPException(status_code=400, detail="Invalid SSO code")
+    with db() as conn:
+        row = conn.execute(
+            """DELETE FROM twitch_highlights.sso_codes
+               WHERE token_hash = %s AND expires_at > now()
+               RETURNING user_id""",
+            (auth_token_hash(code),)
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="SSO code is invalid or expired")
+        user = conn.execute(
+            """SELECT id, github_login, display_name, email, avatar_url
+               FROM twitch_highlights.users WHERE id = %s""",
+            (row[0],)
+        ).fetchone()
+    if not user:
+        raise HTTPException(status_code=401, detail="Account not found")
+    return {"user": {
+        "id": str(user[0]), "github_login": user[1], "name": user[2],
+        "email": user[3], "avatar_url": user[4]
+    }}
+
+
 @app.get("/auth/github/start")
 def auth_github_start(x_worker_secret: str = Header(default="")):
     require_secret(x_worker_secret)
@@ -206,6 +277,7 @@ def auth_github_callback(
     code: str = "",
     state: str = "",
     oriant_oauth_state: str = Cookie(default=""),
+    oriant_sso_return: str = Cookie(default=""),
     x_worker_secret: str = Header(default="")
 ):
     require_secret(x_worker_secret)
@@ -260,12 +332,24 @@ def auth_github_callback(
                    VALUES (%s, %s, now() + interval '30 days')""",
                 (user[0], auth_token_hash(session_token))
             )
-        response = RedirectResponse(f"{APP_BASE_URL}/", status_code=302)
+        sso_return = "https://chess-highlights-oriant765.vercel.app/api/auth/callback"
+        if oriant_sso_return == sso_return:
+            sso_code = secrets.token_urlsafe(32)
+            with db() as conn:
+                conn.execute(
+                    """INSERT INTO twitch_highlights.sso_codes (token_hash, user_id, expires_at)
+                       VALUES (%s, %s, now() + interval '2 minutes')""",
+                    (auth_token_hash(sso_code), user[0])
+                )
+            response = RedirectResponse(f"{sso_return}?code={sso_code}", status_code=302)
+        else:
+            response = RedirectResponse(f"{APP_BASE_URL}/", status_code=302)
         response.set_cookie(
             AUTH_SESSION_COOKIE, session_token, max_age=30 * 24 * 60 * 60,
             httponly=True, secure=True, samesite="lax", path="/"
         )
         response.delete_cookie(AUTH_STATE_COOKIE, path="/api/auth", secure=True, httponly=True, samesite="lax")
+        response.delete_cookie("oriant_sso_return", path="/api/auth", secure=True, httponly=True, samesite="lax")
         return response
     except HTTPException:
         raise
@@ -1243,6 +1327,13 @@ def ensure_schema():
             updated_at timestamptz NOT NULL DEFAULT now(),
             last_login_at timestamptz NOT NULL DEFAULT now()
         )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS twitch_highlights.sso_codes (
+            token_hash text PRIMARY KEY,
+            user_id uuid NOT NULL REFERENCES twitch_highlights.users(id) ON DELETE CASCADE,
+            expires_at timestamptz NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT now()
+        )""")
+        conn.execute("DELETE FROM twitch_highlights.sso_codes WHERE expires_at <= now()")
         conn.execute("""CREATE TABLE IF NOT EXISTS twitch_highlights.user_sessions (
             id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
             user_id uuid NOT NULL REFERENCES twitch_highlights.users(id) ON DELETE CASCADE,
