@@ -1048,7 +1048,7 @@ def render_video(source: Path, clips, quality: str, folder: Path) -> tuple[Path,
         run([
             "ffmpeg", "-y", "-ss", str(clip["start"]), "-i", str(source),
             "-t", str(clip["end"] - clip["start"]),
-            "-vf", f"scale=-2:{height}:force_original_aspect_ratio=decrease",
+            "-vf", f"scale=-2:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
             str(part)
