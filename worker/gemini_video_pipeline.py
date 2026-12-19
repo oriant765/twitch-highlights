@@ -287,7 +287,7 @@ def analyze_video(source: Path, duration: int, transcript, folder: Path, progres
             ]
 
             if not available:
-                wait_seconds = max(1.0, min(cooldown_until) - now)
+                wait_seconds = max(1.0, max(cooldown_until) - now)
                 logger.warning(
                     "All %s Gemini API keys are cooling down; waiting %.0fs before retrying pending chunks",
                     len(clients), wait_seconds
