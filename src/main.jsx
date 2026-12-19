@@ -36,6 +36,8 @@ function App() {
   const [activeTab, setActiveTab] = useState('new');
   const [segmentJobs, setSegmentJobs] = useState([]);
   const [selectedSourceJobId, setSelectedSourceJobId] = useState('');
+  const [segmentNameTemplate, setSegmentNameTemplate] = useState('Minecraft stream   Part <x> <3');
+  const [segmentStartNumber, setSegmentStartNumber] = useState('1');
   const [segmentLoading, setSegmentLoading] = useState(false);
   const [segmentMessage, setSegmentMessage] = useState('');
   const [segmentHistoryLoading, setSegmentHistoryLoading] = useState(false);
@@ -339,7 +341,7 @@ function App() {
       const res = await fetch('/api/segments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-client-key': clientKey },
-        body: JSON.stringify({ source_job_id: selectedSourceJobId })
+        body: JSON.stringify({ source_job_id: selectedSourceJobId, name_template: segmentNameTemplate, start_number: Number(segmentStartNumber) })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || data.error || 'Не удалось запустить нарезку');
@@ -390,6 +392,18 @@ function App() {
       <div className="panel-head"><div><span className="step">02</span><h2>Нарезка сегментов</h2></div><span className="private">● SMART CUTS</span></div>
       <p className="lead segment-lead">Выбери готовое видео лучших моментов. Модель найдёт завершения событий и переходы к следующим моментам, чтобы не разрезать диалоги, реакции и действия посередине.</p>
       <form onSubmit={submitSegmentation}>
+        <div className="segment-naming">
+          <div className="segment-naming-heading">
+            <div><strong>НАЗВАНИЯ ФАЙЛОВ</strong><small>Настрой имя каждого MP4 перед запуском нарезки.</small></div>
+          </div>
+          <label htmlFor="segment-name-template">ШАБЛОН НАЗВАНИЯ</label>
+          <input id="segment-name-template" className="segment-name-input" value={segmentNameTemplate} onChange={e=>setSegmentNameTemplate(e.target.value)} maxLength={160} placeholder="Minecraft stream Part <x> <3" />
+          <div className="segment-name-options">
+            <div><label htmlFor="segment-start-number">НАЧАЛЬНЫЙ НОМЕР</label><input id="segment-start-number" className="segment-number-input" type="number" min="0" max="999999" step="1" value={segmentStartNumber} onChange={e=>setSegmentStartNumber(e.target.value)} /></div>
+            <p><code>&lt;x&gt;</code> автоматически заменяется номером сегмента. Например: <strong>{(segmentNameTemplate || 'Segment <x>').replace(/<x>/gi, String(Math.max(0, Number(segmentStartNumber) || 0))).replace(/[<>:"/\\|?*\x00-\x1F]/g, '').trim() || 'Segment'}.mp4</strong></p>
+          </div>
+          <small className="segment-name-hint">Нумерация будет идти подряд от выбранного числа. Недопустимые для имени файла символы будут удалены.</small>
+        </div>
         <label htmlFor="source-job">ГОТОВОЕ ВИДЕО</label>
         <select id="source-job" className="source-select" value={selectedSourceJobId} onChange={e=>setSelectedSourceJobId(e.target.value)} required>
           <option value="">Выбери готовый проект…</option>
