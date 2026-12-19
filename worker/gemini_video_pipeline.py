@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from google import genai
@@ -116,8 +117,18 @@ def _is_transient_error(exc):
     ))
 
 
-def _analyze_chunk(clients, source: Path, chunk_start: int, chunk_duration: int,
-                   transcript, temp_dir: Path, chunk_index: int):
+class GeminiKeyUnavailable(RuntimeError):
+    """A key hit a temporary quota or service limit and needs a cooldown."""
+
+    def __init__(self, key_index, reason, message):
+        super().__init__(message)
+        self.key_index = key_index
+        self.reason = reason
+
+
+def _analyze_chunk(client, key_index: int, key_count: int, source: Path,
+                   chunk_start: int, chunk_duration: int, transcript,
+                   temp_dir: Path, chunk_index: int):
     proxy = temp_dir / f"gemini_video_{chunk_index:04d}.mp4"
     _make_video_chunk(source, chunk_start, chunk_duration, proxy)
     transcript_context = _transcript_for_window(
@@ -161,74 +172,76 @@ events. If uncertain, lower confidence. Return only valid JSON:
 Interest is an integer from 0 to 10. Only include real candidate moments; do not
 fill the response with ordinary uneventful gameplay. Use precise timestamps.
 """
-    last_error = None
-    for key_index, client in enumerate(clients, 1):
-        uploaded = None
-        try:
-            logger.info(
-                "Gemini visual chunk %s using API key slot %s/%s",
-                chunk_index + 1, key_index, len(clients)
-            )
-            uploaded = client.files.upload(
-                file=proxy,
-                config=types.UploadFileConfig(
-                    mime_type="video/mp4",
-                    display_name=f"oriant-twitch-highlights-{chunk_index + 1}"
-                )
-            )
-            uploaded = _wait_for_file(client, uploaded)
-            for attempt in range(3):
-                try:
-                    response = client.models.generate_content(
-                        model=MODEL,
-                        contents=[uploaded, prompt],
-                        config=types.GenerateContentConfig(
-                            temperature=0.2,
-                            max_output_tokens=8192,
-                            response_mime_type="application/json"
-                        )
-                    )
-                    return _parse_response(response.text)
-                except Exception as exc:
-                    last_error = exc
-                    if _is_quota_error(exc):
-                        logger.warning("Gemini key slot %s reached its quota; switching key", key_index)
-                        break
-                    if _is_transient_error(exc):
-                        if attempt < 2:
-                            delay = 10 * (attempt + 1)
-                            logger.warning(
-                                "Gemini temporary server error on key slot %s; retrying in %ss: %s",
-                                key_index, delay, exc
-                            )
-                            time.sleep(delay)
-                            continue
-                        logger.warning("Gemini key slot %s remains unavailable; switching key", key_index)
-                        break
-                    raise
-        except Exception as exc:
-            last_error = exc
-            if _is_quota_error(exc):
-                logger.warning("Gemini upload/key slot %s reached quota; switching key", key_index)
-            elif _is_transient_error(exc):
-                logger.warning("Gemini key slot %s temporarily unavailable: %s", key_index, exc)
-            else:
-                raise
-        finally:
-            if uploaded is not None:
-                try:
-                    client.files.delete(name=uploaded.name)
-                except Exception:
-                    logger.warning("Could not delete temporary Gemini file %s", uploaded.name, exc_info=True)
+    uploaded = None
     try:
-        proxy.unlink(missing_ok=True)
-    except OSError:
-        pass
-    raise GeminiKeysExhausted(
-        f"All {len(clients)} Gemini API keys are currently rate-limited or unavailable. "
-        f"Last error: {str(last_error)[:1500]}"
-    )
-
+        logger.info(
+            "Gemini visual chunk %s assigned to API key slot %s/%s",
+            chunk_index + 1, key_index + 1, key_count
+        )
+        uploaded = client.files.upload(
+            file=proxy,
+            config=types.UploadFileConfig(
+                mime_type="video/mp4",
+                display_name=f"oriant-twitch-highlights-{chunk_index + 1}"
+            )
+        )
+        uploaded = _wait_for_file(client, uploaded)
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=MODEL,
+                    contents=[uploaded, prompt],
+                    config=types.GenerateContentConfig(
+                        temperature=0.2,
+                        max_output_tokens=8192,
+                        response_mime_type="application/json"
+                    )
+                )
+                return _parse_response(response.text)
+            except Exception as exc:
+                if _is_quota_error(exc):
+                    raise GeminiKeyUnavailable(
+                        key_index, "quota",
+                        f"Gemini key slot {key_index + 1} reached its quota: {str(exc)[:1000]}"
+                    ) from exc
+                if _is_transient_error(exc):
+                    if attempt < 2:
+                        delay = 10 * (attempt + 1)
+                        logger.warning(
+                            "Gemini temporary server error on key slot %s; retrying in %ss: %s",
+                            key_index + 1, delay, exc
+                        )
+                        time.sleep(delay)
+                        continue
+                    raise GeminiKeyUnavailable(
+                        key_index, "transient",
+                        f"Gemini key slot {key_index + 1} remains temporarily unavailable: {str(exc)[:1000]}"
+                    ) from exc
+                raise
+    except GeminiKeyUnavailable:
+        raise
+    except Exception as exc:
+        if _is_quota_error(exc):
+            raise GeminiKeyUnavailable(
+                key_index, "quota",
+                f"Gemini upload on key slot {key_index + 1} reached its quota: {str(exc)[:1000]}"
+            ) from exc
+        if _is_transient_error(exc):
+            raise GeminiKeyUnavailable(
+                key_index, "transient",
+                f"Gemini key slot {key_index + 1} is temporarily unavailable: {str(exc)[:1000]}"
+            ) from exc
+        raise
+    finally:
+        if uploaded is not None:
+            try:
+                client.files.delete(name=uploaded.name)
+            except Exception:
+                logger.warning("Could not delete temporary Gemini file %s", uploaded.name, exc_info=True)
+        try:
+            proxy.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 def _configured_clients():
     keys = []
@@ -249,57 +262,115 @@ def _configured_clients():
 def analyze_video(source: Path, duration: int, transcript, folder: Path, progress_callback=None):
     clients = _configured_clients()
     events = []
-    section_summaries = []
-    chunk_count = (int(duration) + CHUNK_SECONDS - 1) // CHUNK_SECONDS
+    chunks = [
+        (index, chunk_start, min(CHUNK_SECONDS, int(duration) - chunk_start))
+        for index, chunk_start in enumerate(range(0, int(duration), CHUNK_SECONDS))
+    ]
+    chunk_count = len(chunks)
     if progress_callback:
         progress_callback(0, chunk_count)
 
+    # Each key receives one video package per round. Wait for the whole
+    # round to finish before assigning the next packages.
+    pending = list(chunks)
+    completed = 0
+    cooldown_until = [0.0] * len(clients)
+    cooldown_seconds = [60.0] * len(clients)
+
     with tempfile.TemporaryDirectory(prefix="gemini-video-") as temp:
         temp_dir = Path(temp)
-        for index, chunk_start in enumerate(range(0, int(duration), CHUNK_SECONDS)):
-            chunk_duration = min(CHUNK_SECONDS, int(duration) - chunk_start)
+        while pending:
+            now = time.monotonic()
+            available = [
+                index for index, ready_at in enumerate(cooldown_until)
+                if ready_at <= now
+            ]
+
+            if not available:
+                wait_seconds = max(1.0, min(cooldown_until) - now)
+                logger.warning(
+                    "All %s Gemini API keys are cooling down; waiting %.0fs before retrying pending chunks",
+                    len(clients), wait_seconds
+                )
+                if progress_callback:
+                    progress_callback(completed, chunk_count)
+                time.sleep(min(wait_seconds, 20.0))
+                continue
+
+            batch = []
+            for key_index in available:
+                if not pending:
+                    break
+                batch.append((pending.pop(0), key_index))
+
             logger.info(
-                "Gemini video analysis %s/%s: %ss-%ss",
-                index + 1, chunk_count, chunk_start, chunk_start + chunk_duration
+                "Gemini batch starting: %s chunk(s) in parallel, %s key(s) currently available, %s chunk(s) waiting",
+                len(batch), len(available), len(pending)
             )
-            chunk_events = _analyze_chunk(
-                clients, source, chunk_start, chunk_duration,
-                transcript, temp_dir, index
-            )
-            for item in chunk_events:
-                try:
-                    local_start = max(0.0, float(item.get("start_seconds", 0)))
-                    local_end = max(local_start + 1.0, float(item.get("end_seconds", local_start + 30)))
-                    local_start = min(local_start, float(chunk_duration))
-                    local_end = min(local_end, float(chunk_duration))
-                    if local_end <= local_start:
+            with ThreadPoolExecutor(max_workers=len(batch), thread_name_prefix="gemini-key") as executor:
+                futures = {
+                    executor.submit(
+                        _analyze_chunk,
+                        clients[key_index], key_index, len(clients),
+                        source, chunk_start, chunk_duration,
+                        transcript, temp_dir, chunk_index
+                    ): (chunk_index, chunk_start, chunk_duration, key_index)
+                    for (chunk_index, chunk_start, chunk_duration), key_index in batch
+                }
+                for future in as_completed(futures):
+                    chunk_index, chunk_start, chunk_duration, key_index = futures[future]
+                    try:
+                        chunk_events = future.result()
+                    except GeminiKeyUnavailable as exc:
+                        delay = cooldown_seconds[key_index]
+                        cooldown_until[key_index] = time.monotonic() + delay
+                        cooldown_seconds[key_index] = min(delay * 2.0, 3600.0)
+                        pending.append((chunk_index, chunk_start, chunk_duration))
+                        pending.sort(key=lambda item: item[0])
+                        logger.warning(
+                            "Gemini key slot %s/%s temporarily unavailable (%s); "
+                            "its chunk is queued again and the key will be retried in %.0fs: %s",
+                            key_index + 1, len(clients), exc.reason, delay, exc
+                        )
                         continue
-                    interest = max(0, min(10, int(item.get("interest", 0))))
-                    confidence = max(0.0, min(1.0, float(item.get("confidence", 0.0))))
-                    if interest < 4 or confidence < 0.25:
-                        continue
-                    events.append({
-                        "timestamp": round(chunk_start + (local_start + local_end) / 2.0, 2),
-                        "core_start": round(chunk_start + local_start, 2),
-                        "core_end": round(min(duration, chunk_start + local_end), 2),
-                        "start": round(chunk_start + max(0.0, local_start - 5), 2),
-                        "end": round(min(duration, chunk_start + local_end + 12), 2),
-                        "interest": interest,
-                        "event_detected": True,
-                        "category": str(item.get("category", "gameplay"))[:80],
-                        "description": str(item.get("description", ""))[:500],
-                        "confidence": confidence,
-                        "visual_cues": [str(x)[:120] for x in item.get("visual_cues", [])[:8]]
-                        if isinstance(item.get("visual_cues", []), list) else []
-                    })
-                except (TypeError, ValueError):
-                    logger.warning("Ignoring malformed Gemini event: %r", item)
-            logger.info(
-                "Gemini section %s/%s returned %s candidate events",
-                index + 1, chunk_count, len(chunk_events)
-            )
-            if progress_callback:
-                progress_callback(index + 1, chunk_count)
+
+                    for item in chunk_events:
+                        try:
+                            local_start = max(0.0, float(item.get("start_seconds", 0)))
+                            local_end = max(local_start + 1.0, float(item.get("end_seconds", local_start + 30)))
+                            local_start = min(local_start, float(chunk_duration))
+                            local_end = min(local_end, float(chunk_duration))
+                            if local_end <= local_start:
+                                continue
+                            interest = max(0, min(10, int(item.get("interest", 0))))
+                            confidence = max(0.0, min(1.0, float(item.get("confidence", 0.0))))
+                            if interest < 4 or confidence < 0.25:
+                                continue
+                            events.append({
+                                "timestamp": round(chunk_start + (local_start + local_end) / 2.0, 2),
+                                "core_start": round(chunk_start + local_start, 2),
+                                "core_end": round(min(duration, chunk_start + local_end), 2),
+                                "start": round(chunk_start + max(0.0, local_start - 5), 2),
+                                "end": round(min(duration, chunk_start + local_end + 12), 2),
+                                "interest": interest,
+                                "event_detected": True,
+                                "category": str(item.get("category", "gameplay"))[:80],
+                                "description": str(item.get("description", ""))[:500],
+                                "confidence": confidence,
+                                "visual_cues": [str(x)[:120] for x in item.get("visual_cues", [])[:8]]
+                                if isinstance(item.get("visual_cues", []), list) else []
+                            })
+                        except (TypeError, ValueError):
+                            logger.warning("Ignoring malformed Gemini event: %r", item)
+                    completed += 1
+                    cooldown_until[key_index] = 0.0
+                    cooldown_seconds[key_index] = 60.0
+                    logger.info(
+                        "Gemini chunk %s/%s completed; %s/%s chunks finished",
+                        chunk_index + 1, chunk_count, completed, chunk_count
+                    )
+                    if progress_callback:
+                        progress_callback(completed, chunk_count)
 
     events.sort(key=lambda x: (x["timestamp"], -x["interest"]))
     deduplicated = []
@@ -326,7 +397,7 @@ def analyze_video(source: Path, duration: int, transcript, folder: Path, progres
             "chunk_seconds": CHUNK_SECONDS,
             "chunks_analyzed": chunk_count,
             "approx_visual_samples": int(duration) * VIDEO_FPS,
-            "note": "Gemini received chronological video segments, not a small set of selected still images. Video ingestion/model sampling may internally subsample frames."
+            "note": "Gemini received chronological video segments, not a small set of selected stills. Video ingestion/model sampling may internally subsample frames."
         },
         "events": deduplicated
     }
