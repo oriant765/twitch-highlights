@@ -169,3 +169,27 @@ body[data-theme="light"] .account-modal .notice.processing{background:#eaf7f5;co
 .upload-button span{font-size:15px;margin-right:5px}
 body[data-theme="light"] .upload-button{border-color:#2aa99d66;background:#2aa99d0d;color:#187f78}
 @media(max-width:520px){.upload-alternative{gap:10px}.upload-alternative small{width:100%;margin-left:30px}}
+
+
+.segment-naming{margin:0 0 23px;padding:17px;border:1px solid #ffffff20;border-radius:10px;background:#ffffff06}
+.segment-naming-heading{display:flex;justify-content:space-between;margin-bottom:16px}
+.segment-naming-heading>div{display:flex;flex-direction:column;gap:5px}
+.segment-naming-heading strong,.segment-name-options label{font:700 10px 'DM Mono';letter-spacing:.8px;color:#aab1c3}
+.segment-naming-heading small,.segment-name-hint{font-size:10px;color:#858ca0;line-height:1.6}
+.segment-name-input,.segment-number-input{height:45px;padding:0 12px;border:1px solid #ffffff22;border-radius:8px;background:#0b0e17;color:#fff;font:13px Manrope;outline:0}
+.segment-name-input{width:100%;margin:8px 0 13px}
+.segment-name-input:focus,.segment-number-input:focus{border-color:#a78bfa}
+.segment-name-options{display:grid;grid-template-columns:150px 1fr;align-items:end;gap:14px}
+.segment-name-options>div{display:flex;flex-direction:column;gap:7px}
+.segment-number-input{width:100%}
+.segment-name-options p{margin:0;color:#858ca0;font-size:10px;line-height:1.7}
+.segment-name-options code{color:#a78bfa;font:700 11px 'DM Mono'}
+.segment-name-options p strong{color:#c4b5fd;overflow-wrap:anywhere}
+.segment-name-hint{display:block;margin-top:11px}
+body[data-theme="light"] .segment-naming{background:#f8fcfb;border-color:#dcebe8}
+body[data-theme="light"] .segment-naming-heading strong,body[data-theme="light"] .segment-name-options label{color:#52716c}
+body[data-theme="light"] .segment-naming-heading small,body[data-theme="light"] .segment-name-hint,body[data-theme="light"] .segment-name-options p{color:#718783}
+body[data-theme="light"] .segment-name-input,body[data-theme="light"] .segment-number-input{background:#fff;border-color:#d7e8e4;color:#17302e}
+body[data-theme="light"] .segment-name-options code{color:#187f78}
+body[data-theme="light"] .segment-name-options p strong{color:#187f78}
+@media(max-width:520px){.segment-name-options{grid-template-columns:1fr}}
