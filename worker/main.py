@@ -1374,6 +1374,10 @@ def ensure_schema():
             created_at timestamptz NOT NULL DEFAULT now(),
             updated_at timestamptz NOT NULL DEFAULT now()
         )""")
+        conn.execute("""ALTER TABLE twitch_highlights.segment_jobs
+            ADD COLUMN IF NOT EXISTS name_template text NOT NULL DEFAULT 'segment-<x>'""")
+        conn.execute("""ALTER TABLE twitch_highlights.segment_jobs
+            ADD COLUMN IF NOT EXISTS start_number integer NOT NULL DEFAULT 1""")
         conn.execute("""UPDATE twitch_highlights.jobs
             SET completed_at = updated_at
             WHERE status = 'completed' AND completed_at IS NULL""")
@@ -1632,6 +1636,12 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
             raise RuntimeError("Исходное готовое видео не найдено или срок его хранения истёк")
         source_uri, duration, title = row
         with db() as conn:
+            naming = conn.execute(
+                "SELECT name_template, start_number FROM twitch_highlights.segment_jobs WHERE id=%s",
+                (segment_job_id,)
+            ).fetchone()
+            name_template = naming[0] if naming and naming[0] else "segment-<x>"
+            start_number = max(0, min(999999, int(naming[1] if naming else 1)))
             conn.execute(
                 "UPDATE twitch_highlights.segment_jobs SET status='analyzing', updated_at=now() WHERE id=%s",
                 (segment_job_id,)
@@ -1645,8 +1655,16 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
             for index, segment in enumerate(segments, 1):
                 uri = f"hf://buckets/{HF_BUCKET}/segments/{segment_job_id}/segment-{index:03d}.mp4"
                 upload_to_hf(segment["path"], uri)
+                display_number = start_number + index - 1
+                expanded_name = name_template.replace("<x>", str(display_number)).replace("<X>", str(display_number))
+                safe_name = "".join(
+                    char for char in expanded_name
+                    if char not in '<>:"/\\|?*' and ord(char) >= 32
+                ).strip(" .")
+                safe_name = " ".join(safe_name.split())[:120].rstrip(" .") or f"segment-{display_number}"
                 results.append({
-                    "index": index, "storage_uri": uri,
+                    "index": index, "filename": f"{safe_name}.mp4",
+                    "display_number": display_number, "storage_uri": uri,
                     "start_seconds": segment["start"], "end_seconds": segment["end"],
                     "duration_seconds": segment["duration_seconds"],
                     "reason": segment["reason"],
@@ -1823,6 +1841,16 @@ def create_segment_job(payload: dict, background: BackgroundTasks,
         source_job_id = str(uuid.UUID(str(payload.get("source_job_id", ""))))
     except (ValueError, TypeError):
         raise HTTPException(status_code=400, detail="Некорректный ID исходного проекта")
+    name_template = payload.get("name_template", "segment-<x>")
+    if not isinstance(name_template, str):
+        raise HTTPException(status_code=400, detail="Шаблон названия должен быть текстом")
+    name_template = name_template.strip()[:160] or "segment-<x>"
+    try:
+        start_number = int(payload.get("start_number", 1))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Начальный номер должен быть целым числом")
+    if start_number < 0 or start_number > 999999:
+        raise HTTPException(status_code=400, detail="Начальный номер должен быть от 0 до 999999")
     with db() as conn:
         source = conn.execute(
             """SELECT status, output_storage_uri, output_duration_seconds, user_id
@@ -1836,8 +1864,10 @@ def create_segment_job(payload: dict, background: BackgroundTasks,
         if source[3]:
             reserve_user_credit(conn, source[3], "segments", "segment_job_start", segment_id)
         conn.execute(
-            "INSERT INTO twitch_highlights.segment_jobs (id, source_job_id, status) VALUES (%s,%s,'queued')",
-            (segment_id, source_job_id)
+            """INSERT INTO twitch_highlights.segment_jobs
+               (id, source_job_id, status, name_template, start_number)
+               VALUES (%s,%s,'queued',%s,%s)""",
+            (segment_id, source_job_id, name_template, start_number)
         )
     background.add_task(process_segment_job, segment_id, source_job_id)
     return {"id": segment_id, "status": "queued"}
@@ -1893,7 +1923,7 @@ def download_segment_zip(segment_job_id: str, expires: int, sig: str):
                     raise RuntimeError("В списке сегментов обнаружена неполная запись")
                 local_path = os.path.join(temp_dir, f"segment-{index:03d}.mp4")
                 download_from_hf(item["storage_uri"], Path(local_path))
-                archive.write(local_path, arcname=f"segment-{index:03d}.mp4")
+                archive.write(local_path, arcname=item.get("filename") or f"segment-{index:03d}.mp4")
         return FileResponse(
             archive_path, media_type="application/zip",
             filename=f"oriant-segments-{segment_job_id[:8]}.zip",
@@ -1928,7 +1958,7 @@ def download_segment(segment_job_id: str, index: int, expires: int, sig: str):
     try:
         download_from_hf(item["storage_uri"], Path(local_path))
         return FileResponse(local_path, media_type="video/mp4",
-            filename=f"oriant-segment-{index:03d}.mp4",
+            filename=item.get("filename") or f"oriant-segment-{index:03d}.mp4",
             background=BackgroundTask(os.remove, local_path))
     except Exception as exc:
         try:

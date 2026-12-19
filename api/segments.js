@@ -37,13 +37,18 @@ export default async function handler(req, res) {
     }
     if (req.method === 'POST') {
       const { source_job_id } = req.body || {};
+      const nameTemplate = typeof req.body?.name_template === 'string' ? req.body.name_template.trim().slice(0, 160) : 'segment-<x>';
+      const startNumber = Number(req.body?.start_number ?? 1);
+      if (!Number.isInteger(startNumber) || startNumber < 0 || startNumber > 999999) {
+        return res.status(400).json({ error: 'Начальный номер должен быть целым числом от 0 до 999999.' });
+      }
       if (typeof source_job_id !== 'string' || !/^[0-9a-f-]{36}$/i.test(source_job_id)) {
         return res.status(400).json({ error: 'Выбери готовый проект.' });
       }
       const upstream = await fetch(new URL('/segment-jobs', worker), {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify({ source_job_id })
+        body: JSON.stringify({ source_job_id, name_template: nameTemplate || 'segment-<x>', start_number: startNumber })
       });
       const data = await upstream.json().catch(() => ({}));
       return res.status(upstream.status).json(data);
