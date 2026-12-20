@@ -38,6 +38,7 @@ function App() {
   const [selectedSourceJobId, setSelectedSourceJobId] = useState('');
   const [segmentNameTemplate, setSegmentNameTemplate] = useState('Minecraft stream   Part <x> <3');
   const [segmentStartNumber, setSegmentStartNumber] = useState('1');
+  const [segmentMode, setSegmentMode] = useState('long');
   const [segmentLoading, setSegmentLoading] = useState(false);
   const [segmentMessage, setSegmentMessage] = useState('');
   const [segmentHistoryLoading, setSegmentHistoryLoading] = useState(false);
@@ -341,7 +342,7 @@ function App() {
       const res = await fetch('/api/segments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-client-key': clientKey },
-        body: JSON.stringify({ source_job_id: selectedSourceJobId, name_template: segmentNameTemplate, start_number: Number(segmentStartNumber) })
+        body: JSON.stringify({ source_job_id: selectedSourceJobId, name_template: segmentNameTemplate, start_number: Number(segmentStartNumber), segment_mode: segmentMode })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || data.error || 'Не удалось запустить нарезку');
@@ -409,7 +410,14 @@ function App() {
           <option value="">Выбери готовый проект…</option>
           {jobs.filter(j=>j.status==='completed' && j.download_url).map(job=><option key={job.id} value={job.id}>{job.stream_title || job.streamer_name || 'Twitch VOD'} · {formatDuration(job.output_duration_seconds)}</option>)}
         </select>
-        <div className="segment-spec"><strong>4–6 минут на сегмент</strong><span>Длительность подбирается автоматически. Все сегменты будут длиться 4–6 минут; если модель не найдёт безопасную точку, система выберет ближайшую допустимую границу. Всё видео сохранится без пропусков и наложений.</span></div>
+        <div className="segment-mode-option">
+          <label htmlFor="segment-mode">ДЛИТЕЛЬНОСТЬ СЕГМЕНТОВ</label>
+          <select id="segment-mode" className="source-select" value={segmentMode} onChange={e=>setSegmentMode(e.target.value)}>
+            <option value="short">Короткие — до 3:55</option>
+            <option value="long">Длинные — 4–6 минут</option>
+          </select>
+          <div className="segment-spec"><strong>{segmentMode === 'short' ? 'Не длиннее 3:55' : '4–6 минут на сегмент'}</strong><span>{segmentMode === 'short' ? 'Каждый сегмент будет длиться не более 235 секунд. Система старается резать по завершённым событиям; если безопасного перехода нет, выберет ближайшую допустимую границу. Всё видео сохранится без пропусков и наложений.' : 'Длительность подбирается автоматически. Все сегменты будут длиться 4–6 минут; если модель не найдёт безопасную точку, система выберет ближайшую допустимую границу. Всё видео сохранится без пропусков и наложений.'}</span></div>
+        </div>
         <button className="submit" disabled={segmentLoading || !selectedSourceJobId}>{segmentLoading?'ЗАПУСКАЕМ…':'НАЙТИ ПЕРЕХОДЫ И НАРЕЗАТЬ'} <span>↗</span></button>
         {segmentMessage && <div className="notice processing"><strong>{segmentMessage}</strong></div>}
       </form>
