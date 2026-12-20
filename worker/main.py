@@ -1947,7 +1947,7 @@ def list_segment_jobs(x_worker_secret: str = Header(default=""), x_client_key: s
     with db() as conn:
         rows = conn.execute(
             """SELECT sj.id, sj.source_job_id, sj.status, sj.segments, sj.error_message,
-                      sj.created_at, sj.updated_at, j.stream_title
+                      sj.created_at, sj.updated_at, j.stream_title, sj.segment_mode
                FROM twitch_highlights.segment_jobs sj
                JOIN twitch_highlights.jobs j ON j.id=sj.source_job_id
                WHERE j.client_key_hash=%s
@@ -1961,7 +1961,7 @@ def list_segment_jobs(x_worker_secret: str = Header(default=""), x_client_key: s
             for item in (r[3] or [])
         ],
         "error": r[4], "created_at": r[5].isoformat(), "updated_at": r[6].isoformat(),
-        "stream_title": r[7],
+        "stream_title": r[7], "segment_mode": r[8],
         "zip_download_url": make_segment_zip_url(str(r[0])) if r[2] == "completed" and r[3] else None
     } for r in rows]}
 
