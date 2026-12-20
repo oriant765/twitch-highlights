@@ -1063,7 +1063,7 @@ def render_video(source: Path, clips, quality: str, folder: Path) -> tuple[Path,
          "-c", "copy", "-movflags", "+faststart", str(output)])
     return output, probe_duration(output)
 
-def keep_worker_awake(stop_event: threading.Event):
+def keep_worker_awake(stop_event: threading.Event, job_id: str = ""):
     # Railway Serverless sleep is enabled; keep this process awake only while a
     # background render is active. A lightweight self-request resets idle time.
     domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "twitch-highlights-worker-production.up.railway.app")
@@ -1071,6 +1071,16 @@ def keep_worker_awake(stop_event: threading.Event):
     while not stop_event.wait(60):
         if stop_event.is_set():
             break
+        if job_id:
+            try:
+                with db() as conn:
+                    conn.execute(
+                        """UPDATE twitch_highlights.jobs SET updated_at = now()
+                           WHERE id = %s AND status IN ('downloading', 'analyzing', 'rendering', 'uploading')""",
+                        (job_id,)
+                    )
+            except Exception as exc:
+                logger.warning("Job heartbeat update failed for %s: %s", job_id, exc)
         try:
             request = urllib.request.Request(url, headers={"x-worker-secret": WORKER_API_SECRET})
             with urllib.request.urlopen(request, timeout=5) as response:
@@ -1198,7 +1208,7 @@ def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: 
 def process_job(job_id: str, vod_url: str, target_percent: int, quality: str, uploaded_path: str = ""):
     job_id = str(job_id)
     stop_heartbeat = threading.Event()
-    heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat,), daemon=True)
+    heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat, job_id), daemon=True)
     heartbeat.start()
     try:
         if not DATABASE_URL or not HF_TOKEN:
@@ -1271,7 +1281,7 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str, up
 def resume_job(job_id: str):
     job_id = str(job_id)
     stop_heartbeat = threading.Event()
-    heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat,), daemon=True)
+    heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat, job_id), daemon=True)
     heartbeat.start()
     try:
         with db() as conn:
