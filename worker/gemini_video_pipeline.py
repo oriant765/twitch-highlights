@@ -116,6 +116,15 @@ def _is_transient_error(exc):
         "internal server error", "service unavailable"
     ))
 
+def _is_key_rejected(exc):
+    """Whether the provider rejected this credential so the task should fail over."""
+    status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    message = str(exc).lower()
+    return status in (401, 403) or any(marker in message for marker in (
+        "api key not valid", "invalid api key", "api_key_invalid",
+        "permission_denied", "permission denied", "unauthorized"
+    ))
+
 
 class GeminiKeyUnavailable(RuntimeError):
     """A key hit a temporary quota or service limit and needs a cooldown."""
@@ -204,6 +213,11 @@ fill the response with ordinary uneventful gameplay. Use precise timestamps.
                         key_index, "quota",
                         f"Gemini key slot {key_index + 1} reached its quota: {str(exc)[:1000]}"
                     ) from exc
+                if _is_key_rejected(exc):
+                    raise GeminiKeyUnavailable(
+                        key_index, "invalid_key",
+                        f"Gemini key slot {key_index + 1} was rejected: {str(exc)[:1000]}"
+                    ) from exc
                 if _is_transient_error(exc):
                     if attempt < 2:
                         delay = 10 * (attempt + 1)
@@ -225,6 +239,11 @@ fill the response with ordinary uneventful gameplay. Use precise timestamps.
             raise GeminiKeyUnavailable(
                 key_index, "quota",
                 f"Gemini upload on key slot {key_index + 1} reached its quota: {str(exc)[:1000]}"
+            ) from exc
+        if _is_key_rejected(exc):
+            raise GeminiKeyUnavailable(
+                key_index, "invalid_key",
+                f"Gemini upload key slot {key_index + 1} was rejected: {str(exc)[:1000]}"
             ) from exc
         if _is_transient_error(exc):
             raise GeminiKeyUnavailable(
