@@ -1395,6 +1395,53 @@ def ensure_schema():
             WHERE status = 'completed' AND completed_at IS NULL""")
 
 
+async def recover_interrupted_downloads():
+    """Requeue stale VOD downloads after a worker process restart, without creating or charging a new job."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            with db() as conn:
+                rows = conn.execute(
+                    """SELECT id, vod_url, target_percent, quality
+                       FROM twitch_highlights.jobs
+                       WHERE worker_id = %s
+                         AND status = 'downloading'
+                         AND source_storage_uri IS NULL
+                         AND updated_at < now() - interval '3 minutes'
+                       ORDER BY updated_at
+                       LIMIT 3
+                       FOR UPDATE SKIP LOCKED""",
+                    (WORKER_ID,)
+                ).fetchall()
+                for row in rows:
+                    conn.execute(
+                        """UPDATE twitch_highlights.jobs
+                           SET updated_at = now(), error_message = NULL
+                           WHERE id = %s AND status = 'downloading'
+                             AND source_storage_uri IS NULL""",
+                        (row[0],)
+                    )
+            for row in rows:
+                job_id, vod_url, target_percent, quality = row
+                logger.warning("Recovering interrupted VOD download for existing job %s", job_id)
+                task = asyncio.create_task(asyncio.to_thread(
+                    process_job, str(job_id), str(vod_url), int(target_percent), str(quality)
+                ))
+                _RECOVERY_TASKS.add(task)
+                task.add_done_callback(_RECOVERY_TASKS.discard)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Interrupted VOD recovery scan failed")
+
+
+@app.on_event("startup")
+async def start_interrupted_download_recovery():
+    asyncio.create_task(recover_interrupted_downloads())
+
+
+
+
 @app.get("/internal/keepalive")
 def internal_keepalive(x_worker_secret: str = Header(default="")):
     require_secret(x_worker_secret)
