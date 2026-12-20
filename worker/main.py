@@ -1275,8 +1275,8 @@ def resume_job(job_id: str):
         with db() as conn:
             row = conn.execute(
                 """SELECT source_duration_seconds, target_percent, quality, source_storage_uri
-                   FROM twitch_highlights.jobs WHERE id = %s AND client_key_hash = %s""",
-                (job_id, owner_hash)
+                   FROM twitch_highlights.jobs WHERE id = %s""",
+                (job_id,)
             ).fetchone()
         if not row or not row[0] or not row[3]:
             raise RuntimeError("Не найдены исходный VOD или длительность задачи")
