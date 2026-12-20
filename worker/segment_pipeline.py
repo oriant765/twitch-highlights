@@ -64,7 +64,7 @@ def _analyze_boundaries(source: Path, duration: int, folder: Path, segment_mode:
     clients = _configured_clients()
     logger.info("Gemini segment analysis configured with %s API key(s)", len(clients))
     candidates = []
-    interval_guidance = "around each 2–3:55 interval" if segment_mode == "short" else "around each 4–6 minute interval"
+    interval_guidance = "around each 2–2:55 interval" if segment_mode == "short" else "around each 4–6 minute interval"
     with tempfile.TemporaryDirectory(prefix="oriant-segment-analysis-") as tmp:
         tmpdir = Path(tmp)
         for index, start in enumerate(range(0, duration, ANALYSIS_CHUNK_SECONDS)):
@@ -192,10 +192,10 @@ def choose_segments(duration: int, candidates, segment_mode: str = "long"):
         raise RuntimeError("Некорректная длительность исходного видео")
 
     if segment_mode == "short":
-        min_length, max_length, target_length = 60.0, 235.0, 180.0
+        min_length, max_length, target_length = 60.0, 175.0, 150.0
         if duration <= max_length:
             return [{"start": 0.0, "end": round(duration, 2),
-                     "reason": "Исходное видео не длиннее 3:55 — сохранено целиком.",
+                     "reason": "Исходное видео не длиннее 2:55 — сохранено целиком.",
                      "boundary_confidence": 1.0}]
     else:
         min_length, max_length, target_length = 240.0, 360.0, 300.0
