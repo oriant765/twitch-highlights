@@ -35,6 +35,7 @@ logger = logging.getLogger("twitch-highlights-worker")
 
 app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.2")
 _RECOVERY_TASKS = set()
+_RECOVERY_LOOP_TASK = None
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"https://[a-z0-9-]+\.vercel\.app",
@@ -1437,7 +1438,8 @@ async def recover_interrupted_downloads():
 
 @app.on_event("startup")
 async def start_interrupted_download_recovery():
-    asyncio.create_task(recover_interrupted_downloads())
+    global _RECOVERY_LOOP_TASK
+    _RECOVERY_LOOP_TASK = asyncio.create_task(recover_interrupted_downloads())
 
 
 
