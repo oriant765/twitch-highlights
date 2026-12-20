@@ -74,7 +74,7 @@ and the next distinct moment is about to begin. Never suggest a cut during speec
 a reaction, a fight, a reveal, a joke, a payoff, or any ongoing action. Prefer a
 short pause, a scene/game-state change, a completed reaction followed by a new
 topic, or a clear transition. Return candidate boundary timestamps relative to
-this section, ideally one or more options around each interval requested below.
+this section, ideally one or more options {interval_guidance} from the beginning of the full montage.
 Do not invent cuts just to hit an exact time.
 Return JSON only:
 {{"boundaries":[{{"time_seconds":240,"confidence":0.9,"reason":"The previous moment resolves and a new scene begins"}}]}}
