@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -33,6 +34,7 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("twitch-highlights-worker")
 
 app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.2")
+_RECOVERY_TASKS = set()
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"https://[a-z0-9-]+\.vercel\.app",
