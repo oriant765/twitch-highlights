@@ -36,6 +36,7 @@ logger = logging.getLogger("twitch-highlights-worker")
 app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.2")
 _RECOVERY_TASKS = set()
 _RECOVERY_LOOP_TASK = None
+_SEGMENT_RECOVERY_LOOP_TASK = None
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"https://[a-z0-9-]+\.vercel\.app",
@@ -1440,8 +1441,9 @@ async def recover_interrupted_downloads():
 
 @app.on_event("startup")
 async def start_interrupted_download_recovery():
-    global _RECOVERY_LOOP_TASK
+    global _RECOVERY_LOOP_TASK, _SEGMENT_RECOVERY_LOOP_TASK
     _RECOVERY_LOOP_TASK = asyncio.create_task(recover_interrupted_downloads())
+    _SEGMENT_RECOVERY_LOOP_TASK = asyncio.create_task(recover_interrupted_segment_jobs())
 
 
 
@@ -1684,10 +1686,29 @@ def create_job(payload: JobRequest, background: BackgroundTasks,
     return {"id": job_id, "status": "queued", "target_percent": payload.target_percent,
             "worker": assigned_worker}
 
+def keep_segment_job_updated(segment_job_id: str, stop: threading.Event):
+    """Refresh the lease timestamp so recovery never duplicates a live segmentation."""
+    while not stop.wait(45):
+        try:
+            with db() as conn:
+                conn.execute(
+                    """UPDATE twitch_highlights.segment_jobs
+                       SET updated_at=now()
+                       WHERE id=%s AND status='analyzing'""",
+                    (segment_job_id,)
+                )
+        except Exception:
+            logger.exception("Could not refresh heartbeat for segment job %s", segment_job_id)
+
+
 def process_segment_job(segment_job_id: str, source_job_id: str):
     stop = threading.Event()
     heartbeat = threading.Thread(target=keep_worker_awake, args=(stop,), daemon=True)
+    segment_heartbeat = threading.Thread(
+        target=keep_segment_job_updated, args=(segment_job_id, stop), daemon=True
+    )
     heartbeat.start()
+    segment_heartbeat.start()
     try:
         with db() as conn:
             row = conn.execute(
@@ -1766,6 +1787,45 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
     finally:
         stop.set()
         heartbeat.join(timeout=6)
+        segment_heartbeat.join(timeout=6)
+
+
+async def recover_interrupted_segment_jobs():
+    """Resume queued or abandoned segmentation rows without creating jobs or charging credits again."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            with db() as conn:
+                rows = conn.execute(
+                    """SELECT id, source_job_id
+                       FROM twitch_highlights.segment_jobs
+                       WHERE (status='queued' AND created_at < now() - interval '45 seconds')
+                          OR (status='analyzing' AND updated_at < now() - interval '4 minutes')
+                       ORDER BY created_at
+                       LIMIT 3
+                       FOR UPDATE SKIP LOCKED"""
+                ).fetchall()
+                for segment_id, _source_id in rows:
+                    conn.execute(
+                        """UPDATE twitch_highlights.segment_jobs
+                           SET status='analyzing', updated_at=now()
+                           WHERE id=%s AND status IN ('queued','analyzing')""",
+                        (segment_id,)
+                    )
+            for segment_id, source_id in rows:
+                logger.warning(
+                    "Recovering interrupted segmentation %s for source job %s",
+                    segment_id, source_id
+                )
+                task = asyncio.create_task(asyncio.to_thread(
+                    process_segment_job, str(segment_id), str(source_id)
+                ))
+                _RECOVERY_TASKS.add(task)
+                task.add_done_callback(_RECOVERY_TASKS.discard)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Interrupted segment recovery scan failed")
 
 
 def make_segment_zip_url(segment_job_id: str) -> str:
