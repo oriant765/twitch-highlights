@@ -291,7 +291,7 @@ def choose_segments(duration: int, candidates, segment_mode: str = "long"):
         edges = [round(duration * i / count, 2) for i in range(count + 1)]
         result = [{
             "start": edges[i], "end": edges[i + 1],
-            "reason": "Равномерное деление для соблюдения диапазона 4–6 минут.",
+            "reason": f"Равномерное деление для соблюдения диапазона {int(min_length)}–{int(max_length)} секунд.",
             "boundary_confidence": 0.0
         } for i in range(count)]
     return result
