@@ -37,6 +37,8 @@ export default async function handler(req, res) {
     }
     if (req.method === 'POST') {
       const { source_job_id } = req.body || {};
+      const segmentMode = req.body?.segment_mode === 'short' ? 'short' : req.body?.segment_mode === 'long' || req.body?.segment_mode == null ? 'long' : null;
+      if (!segmentMode) return res.status(400).json({ error: 'Выбери допустимую длительность сегментов.' });
       const nameTemplate = typeof req.body?.name_template === 'string' ? req.body.name_template.trim().slice(0, 160) : 'segment-<x>';
       const startNumber = Number(req.body?.start_number ?? 1);
       if (!Number.isInteger(startNumber) || startNumber < 0 || startNumber > 999999) {
@@ -48,7 +50,7 @@ export default async function handler(req, res) {
       const upstream = await fetch(new URL('/segment-jobs', worker), {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify({ source_job_id, name_template: nameTemplate || 'segment-<x>', start_number: startNumber })
+        body: JSON.stringify({ source_job_id, name_template: nameTemplate || 'segment-<x>', start_number: startNumber, segment_mode: segmentMode })
       });
       const data = await upstream.json().catch(() => ({}));
       return res.status(upstream.status).json(data);

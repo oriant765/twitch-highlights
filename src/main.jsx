@@ -38,6 +38,7 @@ function App() {
   const [selectedSourceJobId, setSelectedSourceJobId] = useState('');
   const [segmentNameTemplate, setSegmentNameTemplate] = useState('Minecraft stream   Part <x> <3');
   const [segmentStartNumber, setSegmentStartNumber] = useState('1');
+  const [segmentMode, setSegmentMode] = useState('long');
   const [segmentLoading, setSegmentLoading] = useState(false);
   const [segmentMessage, setSegmentMessage] = useState('');
   const [segmentHistoryLoading, setSegmentHistoryLoading] = useState(false);
@@ -341,7 +342,7 @@ function App() {
       const res = await fetch('/api/segments', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-client-key': clientKey },
-        body: JSON.stringify({ source_job_id: selectedSourceJobId, name_template: segmentNameTemplate, start_number: Number(segmentStartNumber) })
+        body: JSON.stringify({ source_job_id: selectedSourceJobId, name_template: segmentNameTemplate, start_number: Number(segmentStartNumber), segment_mode: segmentMode })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || data.error || 'Не удалось запустить нарезку');
@@ -409,14 +410,21 @@ function App() {
           <option value="">Выбери готовый проект…</option>
           {jobs.filter(j=>j.status==='completed' && j.download_url).map(job=><option key={job.id} value={job.id}>{job.stream_title || job.streamer_name || 'Twitch VOD'} · {formatDuration(job.output_duration_seconds)}</option>)}
         </select>
-        <div className="segment-spec"><strong>4–6 минут на сегмент</strong><span>Длительность подбирается автоматически. Все сегменты будут длиться 4–6 минут; если модель не найдёт безопасную точку, система выберет ближайшую допустимую границу. Всё видео сохранится без пропусков и наложений.</span></div>
+        <div className="segment-mode-option">
+          <label htmlFor="segment-mode">ДЛИТЕЛЬНОСТЬ СЕГМЕНТОВ</label>
+          <select id="segment-mode" className="source-select" value={segmentMode} onChange={e=>setSegmentMode(e.target.value)}>
+            <option value="short">Короткие — до 3:55</option>
+            <option value="long">Длинные — 4–6 минут</option>
+          </select>
+          <div className="segment-spec"><strong>{segmentMode === 'short' ? 'Не длиннее 3:55' : '4–6 минут на сегмент'}</strong><span>{segmentMode === 'short' ? 'Каждый сегмент будет длиться не более 235 секунд. Система старается резать по завершённым событиям; если безопасного перехода нет, выберет ближайшую допустимую границу. Всё видео сохранится без пропусков и наложений.' : 'Длительность подбирается автоматически. Все сегменты будут длиться 4–6 минут; если модель не найдёт безопасную точку, система выберет ближайшую допустимую границу. Всё видео сохранится без пропусков и наложений.'}</span></div>
+        </div>
         <button className="submit" disabled={segmentLoading || !selectedSourceJobId}>{segmentLoading?'ЗАПУСКАЕМ…':'НАЙТИ ПЕРЕХОДЫ И НАРЕЗАТЬ'} <span>↗</span></button>
         {segmentMessage && <div className="notice processing"><strong>{segmentMessage}</strong></div>}
       </form>
       <div className="segment-history">
         <div className="history-head"><div><span className="step">02A</span><h2>Результаты сегментации</h2></div></div>
         {segmentHistoryLoading && segmentJobs.length===0 ? <div className="empty">Загружаем список сегментов…</div> : segmentHistoryError && segmentJobs.length===0 ? <div className="empty"><p>{segmentHistoryError}</p><button type="button" className="download-link" onClick={()=>loadSegmentJobs().catch(()=>{})}>ПОВТОРИТЬ ЗАГРУЗКУ ↻</button></div> : segmentJobs.length===0 ? <div className="empty">Здесь появятся нарезанные сегменты.</div> : <div className="job-list">{segmentJobs.map(task=><article className="job-card" key={task.id}>
-          <div className="job-top"><div><strong>{task.stream_title || 'Готовое видео'}</strong><small>{formatDate(task.created_at)}</small></div><span className={'status-pill '+task.status}>{task.status==='completed'?'Готово':task.status==='expired'?'Срок хранения истёк':task.status==='failed'?'Ошибка':task.status==='queued'?'В очереди':'Анализ переходов'}</span></div>
+          <div className="job-top"><div><strong>{task.stream_title || 'Готовое видео'}</strong><small>{formatDate(task.created_at)} · {task.segment_mode === 'short' ? 'до 3:55' : '4–6 минут'}</small></div><span className={'status-pill '+task.status}>{task.status==='completed'?'Готово':task.status==='expired'?'Срок хранения истёк':task.status==='failed'?'Ошибка':task.status==='queued'?'В очереди':'Анализ переходов'}</span></div>
           {task.error && <p className="job-error">{task.error}</p>}
           {task.status==='completed' && <><a className="download-link segment-zip-download" href={task.zip_download_url}>СКАЧАТЬ ВСЕ СЕГМЕНТЫ · ZIP ↗</a><details className="segment-dropdown"><summary>СПИСОК СЕГМЕНТОВ · {(task.segments||[]).length} <span>РАЗВЕРНУТЬ ↓</span></summary><div className="segment-results">{(task.segments||[]).map(segment=><div className="segment-result" key={segment.index}><div><strong>Сегмент {segment.index}</strong><small>{formatDuration(segment.duration_seconds)} · {Math.floor(segment.start_seconds/60)}:{String(Math.floor(segment.start_seconds%60)).padStart(2,'0')} — {Math.floor(segment.end_seconds/60)}:{String(Math.floor(segment.end_seconds%60)).padStart(2,'0')}</small><p>{segment.description || 'Описание не было создано для этого сегмента.'}</p></div><a className="download-link" href={segment.download_url}>СКАЧАТЬ ↗</a></div>)}</div></details></>}
           {task.status==='expired' && <p className="job-retention">Срок хранения сегментов истёк — файлы удалены из хранилища. Чтобы скачать их, запусти сегментацию заново.</p>}

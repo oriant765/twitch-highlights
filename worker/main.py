@@ -1391,6 +1391,8 @@ def ensure_schema():
             ADD COLUMN IF NOT EXISTS name_template text NOT NULL DEFAULT 'segment-<x>'""")
         conn.execute("""ALTER TABLE twitch_highlights.segment_jobs
             ADD COLUMN IF NOT EXISTS start_number integer NOT NULL DEFAULT 1""")
+        conn.execute("""ALTER TABLE twitch_highlights.segment_jobs
+            ADD COLUMN IF NOT EXISTS segment_mode text NOT NULL DEFAULT 'long'""")
         conn.execute("""UPDATE twitch_highlights.jobs
             SET completed_at = updated_at
             WHERE status = 'completed' AND completed_at IS NULL""")
@@ -1698,11 +1700,12 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
         source_uri, duration, title = row
         with db() as conn:
             naming = conn.execute(
-                "SELECT name_template, start_number FROM twitch_highlights.segment_jobs WHERE id=%s",
+                "SELECT name_template, start_number, segment_mode FROM twitch_highlights.segment_jobs WHERE id=%s",
                 (segment_job_id,)
             ).fetchone()
             name_template = naming[0] if naming and naming[0] else "segment-<x>"
             start_number = max(0, min(999999, int(naming[1] if naming else 1)))
+            segment_mode = naming[2] if naming and naming[2] in ('short', 'long') else 'long'
             conn.execute(
                 "UPDATE twitch_highlights.segment_jobs SET status='analyzing', updated_at=now() WHERE id=%s",
                 (segment_job_id,)
@@ -1711,7 +1714,7 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
             folder = Path(tmp)
             source = folder / "highlights-source.mp4"
             download_from_hf(source_uri, source)
-            segments = create_segments(source, int(duration), folder)
+            segments = create_segments(source, int(duration), folder, segment_mode=segment_mode)
             results = []
             for index, segment in enumerate(segments, 1):
                 uri = f"hf://buckets/{HF_BUCKET}/segments/{segment_job_id}/segment-{index:03d}.mp4"
@@ -1912,6 +1915,9 @@ def create_segment_job(payload: dict, background: BackgroundTasks,
         raise HTTPException(status_code=400, detail="Начальный номер должен быть целым числом")
     if start_number < 0 or start_number > 999999:
         raise HTTPException(status_code=400, detail="Начальный номер должен быть от 0 до 999999")
+    segment_mode = payload.get("segment_mode", "long")
+    if segment_mode not in ("short", "long"):
+        raise HTTPException(status_code=400, detail="Некорректный режим длительности сегментов")
     with db() as conn:
         source = conn.execute(
             """SELECT status, output_storage_uri, output_duration_seconds, user_id
@@ -1926,9 +1932,9 @@ def create_segment_job(payload: dict, background: BackgroundTasks,
             reserve_user_credit(conn, source[3], "segments", "segment_job_start", segment_id)
         conn.execute(
             """INSERT INTO twitch_highlights.segment_jobs
-               (id, source_job_id, status, name_template, start_number)
-               VALUES (%s,%s,'queued',%s,%s)""",
-            (segment_id, source_job_id, name_template, start_number)
+               (id, source_job_id, status, name_template, start_number, segment_mode)
+               VALUES (%s,%s,'queued',%s,%s,%s)""",
+            (segment_id, source_job_id, name_template, start_number, segment_mode)
         )
     background.add_task(process_segment_job, segment_id, source_job_id)
     return {"id": segment_id, "status": "queued"}
@@ -1941,7 +1947,7 @@ def list_segment_jobs(x_worker_secret: str = Header(default=""), x_client_key: s
     with db() as conn:
         rows = conn.execute(
             """SELECT sj.id, sj.source_job_id, sj.status, sj.segments, sj.error_message,
-                      sj.created_at, sj.updated_at, j.stream_title
+                      sj.created_at, sj.updated_at, j.stream_title, sj.segment_mode
                FROM twitch_highlights.segment_jobs sj
                JOIN twitch_highlights.jobs j ON j.id=sj.source_job_id
                WHERE j.client_key_hash=%s
@@ -1955,7 +1961,7 @@ def list_segment_jobs(x_worker_secret: str = Header(default=""), x_client_key: s
             for item in (r[3] or [])
         ],
         "error": r[4], "created_at": r[5].isoformat(), "updated_at": r[6].isoformat(),
-        "stream_title": r[7],
+        "stream_title": r[7], "segment_mode": r[8],
         "zip_download_url": make_segment_zip_url(str(r[0])) if r[2] == "completed" and r[3] else None
     } for r in rows]}
 

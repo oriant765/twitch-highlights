@@ -193,3 +193,6 @@ body[data-theme="light"] .segment-name-input,body[data-theme="light"] .segment-n
 body[data-theme="light"] .segment-name-options code{color:#187f78}
 body[data-theme="light"] .segment-name-options p strong{color:#187f78}
 @media(max-width:520px){.segment-name-options{grid-template-columns:1fr}}
+
+.segment-mode-option{margin-top:20px}.segment-mode-option>label{display:block;margin-bottom:9px;font:700 10px 'DM Mono';letter-spacing:.8px;color:#aab1c3}
+body[data-theme="light"] .segment-mode-option>label{color:#718783}

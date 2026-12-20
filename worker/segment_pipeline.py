@@ -59,11 +59,12 @@ def _detect_media_boundaries(source: Path):
     return found
 
 
-def _analyze_boundaries(source: Path, duration: int, folder: Path):
+def _analyze_boundaries(source: Path, duration: int, folder: Path, segment_mode: str = "long"):
     # Use the same configured Gemini key pool and rotation as highlight detection.
     clients = _configured_clients()
     logger.info("Gemini segment analysis configured with %s API key(s)", len(clients))
     candidates = []
+    interval_guidance = "around each 2–3:55 interval" if segment_mode == "short" else "around each 4–6 minute interval"
     with tempfile.TemporaryDirectory(prefix="oriant-segment-analysis-") as tmp:
         tmpdir = Path(tmp)
         for index, start in enumerate(range(0, duration, ANALYSIS_CHUNK_SECONDS)):
@@ -79,7 +80,7 @@ and the next distinct moment is about to begin. Never suggest a cut during speec
 a reaction, a fight, a reveal, a joke, a payoff, or any ongoing action. Prefer a
 short pause, a scene/game-state change, a completed reaction followed by a new
 topic, or a clear transition. Return candidate boundary timestamps relative to
-this section, ideally one or more options around each 4–6 minute interval from
+this section, ideally one or more options {interval_guidance} from
 the beginning of the full montage. Do not invent cuts just to hit an exact time.
 Return JSON only:
 {{"boundaries":[{{"time_seconds":240,"confidence":0.9,"reason":"The previous moment resolves and a new scene begins"}}]}}
@@ -184,30 +185,36 @@ Only include confidence >= 0.55. No boundary within the first or last 8 seconds.
     return deduped
 
 
-def choose_segments(duration: int, candidates):
-    """Partition the entire timeline into 4–6 minute pieces whenever possible.
-
-    Gemini boundaries are preferred, but evenly spaced fallback boundaries are
-    always added so a long source can never silently become one oversized file.
-    """
+def choose_segments(duration: int, candidates, segment_mode: str = "long"):
+    """Partition the full timeline according to the selected segment duration."""
     duration = float(duration)
     if duration <= 0:
         raise RuntimeError("Некорректная длительность исходного видео")
-    # A source shorter than four minutes cannot mathematically be split into
-    # 4-minute pieces. Keep it intact as the sole exception.
-    if duration < 240:
-        return [{"start": 0.0, "end": round(duration, 2),
-                 "reason": "Исходное видео короче 4 минут — сохранено целиком.",
-                 "boundary_confidence": 1.0}]
 
-    min_parts = max(1, int((duration + 359.999) // 360))
-    max_parts = max(1, int(duration // 240))
+    if segment_mode == "short":
+        min_length, max_length, target_length = 60.0, 235.0, 180.0
+        if duration <= max_length:
+            return [{"start": 0.0, "end": round(duration, 2),
+                     "reason": "Исходное видео не длиннее 3:55 — сохранено целиком.",
+                     "boundary_confidence": 1.0}]
+    else:
+        min_length, max_length, target_length = 240.0, 360.0, 300.0
+        # A source shorter than four minutes cannot be split into 4-minute pieces.
+        if duration < min_length:
+            return [{"start": 0.0, "end": round(duration, 2),
+                     "reason": "Исходное видео короче 4 минут — сохранено целиком.",
+                     "boundary_confidence": 1.0}]
+
+    min_parts = max(1, int((duration + max_length - 0.001) // max_length))
+    max_parts = max(1, int(duration // min_length))
     if min_parts > max_parts:
-        raise RuntimeError(
-            "Исходное видео длится от 6 до 8 минут: математически невозможно "
-            "разделить его на сегменты по 4–6 минут без нарушения диапазона."
-        )
-    preferred_parts = max(min_parts, min(max_parts, round(duration / 300)))
+        if segment_mode == "long":
+            raise RuntimeError(
+                "Исходное видео длится от 6 до 8 минут: математически невозможно "
+                "разделить его на сегменты по 4–6 минут без нарушения диапазона."
+            )
+        raise RuntimeError("Не удалось подобрать допустимую длительность сегментов.")
+    preferred_parts = max(min_parts, min(max_parts, round(duration / target_length)))
     fallback_points = {
         round(duration * index / preferred_parts, 2)
         for index in range(1, preferred_parts)
@@ -242,13 +249,13 @@ def choose_segments(duration: int, candidates):
         # Bound the scan to the maximum allowed segment duration.
         for j in range(i + 1, n):
             length = points[j] - points[i]
-            if length > 360:
+            if length > max_length:
                 break
-            if length < 240:
+            if length < min_length:
                 continue
             boundary = by_time.get(points[j])
             quality = (boundary["confidence"] * 40 if boundary else 0.0) if j != n - 1 else 0.0
-            length_penalty = abs(length - 300) / 30
+            length_penalty = abs(length - target_length) / max(1.0, (max_length - min_length) / 4)
             synthetic_penalty = 2.0 if boundary and boundary.get("synthetic") else 0.0
             new_score = score + quality - length_penalty - synthetic_penalty
             if best[j] is None or new_score > best[j][0]:
@@ -260,7 +267,7 @@ def choose_segments(duration: int, candidates):
         edges = [round(duration * i / count, 2) for i in range(count + 1)]
         return [{
             "start": edges[i], "end": edges[i + 1],
-            "reason": "Равномерное деление для соблюдения диапазона 4–6 минут.",
+            "reason": f"Равномерное деление для соблюдения диапазона {int(min_length)}–{int(max_length)} секунд.",
             "boundary_confidence": 0.0
         } for i in range(count)]
 
@@ -278,13 +285,13 @@ def choose_segments(duration: int, candidates):
         abs(result[-1]["end"] - duration) > 0.02 or
         any(abs(result[i]["end"] - result[i + 1]["start"]) > 0.02
             for i in range(len(result) - 1)) or
-        any(not 240 <= item["end"] - item["start"] <= 360
+        any(not min_length <= item["end"] - item["start"] <= max_length
             for item in result)):
         count = preferred_parts
         edges = [round(duration * i / count, 2) for i in range(count + 1)]
         result = [{
             "start": edges[i], "end": edges[i + 1],
-            "reason": "Равномерное деление для соблюдения диапазона 4–6 минут.",
+            "reason": f"Равномерное деление для соблюдения диапазона {int(min_length)}–{int(max_length)} секунд.",
             "boundary_confidence": 0.0
         } for i in range(count)]
     return result
@@ -358,7 +365,7 @@ def _describe_segment(path: Path, index: int, clients):
 
 
 
-def create_segments(source: Path, duration: int, folder: Path):
+def create_segments(source: Path, duration: int, folder: Path, segment_mode: str = "long"):
     # Read the actual media duration with sub-second precision instead of the
     # integer duration stored in the jobs table, so the final fraction is kept.
     precise = subprocess.run(
@@ -371,8 +378,10 @@ def create_segments(source: Path, duration: int, folder: Path):
     exact_duration = float(precise.stdout.strip())
     if exact_duration <= 0:
         raise RuntimeError("Некорректная длительность исходного видео")
-    candidates = _analyze_boundaries(source, int(exact_duration), folder)
-    segments = choose_segments(exact_duration, candidates)
+    if segment_mode not in ("short", "long"):
+        raise RuntimeError("Некорректный режим длительности сегментов")
+    candidates = _analyze_boundaries(source, int(exact_duration), folder, segment_mode)
+    segments = choose_segments(exact_duration, candidates, segment_mode)
     outputs = []
     for index, segment in enumerate(segments, 1):
         output = folder / f"segment-{index:03d}.mp4"
