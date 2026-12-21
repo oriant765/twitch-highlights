@@ -1487,9 +1487,11 @@ def internal_process_segment_job(
     require_secret(x_worker_secret)
     with db() as conn:
         row = conn.execute(
-            """SELECT source_job_id FROM twitch_highlights.segment_jobs
-               WHERE id=%s AND worker_id=%s AND status='queued'""",
-            (payload.segment_job_id, WORKER_ID)
+            """UPDATE twitch_highlights.segment_jobs
+               SET status='analyzing', worker_id=%s, updated_at=now()
+               WHERE id=%s AND worker_id=%s AND status='queued'
+               RETURNING source_job_id""",
+            (WORKER_ID, payload.segment_job_id, WORKER_ID)
         ).fetchone()
     if not row:
         raise HTTPException(status_code=409, detail="Segmentation job is not queued for this worker")
@@ -1772,8 +1774,8 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
             start_number = max(0, min(999999, int(naming[1] if naming else 1)))
             segment_mode = naming[2] if naming and naming[2] in ('short', 'long') else 'long'
             conn.execute(
-                "UPDATE twitch_highlights.segment_jobs SET status='analyzing', updated_at=now() WHERE id=%s",
-                (segment_job_id,)
+                "UPDATE twitch_highlights.segment_jobs SET status='analyzing', worker_id=%s, updated_at=now() WHERE id=%s",
+                (WORKER_ID, segment_job_id)
             )
         with tempfile.TemporaryDirectory(prefix=f"th-segments-{segment_job_id[:8]}-") as tmp:
             folder = Path(tmp)
@@ -1792,10 +1794,30 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
                  "position": row[2], "reason": row[3]}
                 for row in source_clips
             ]
+            def save_render_progress(total, rendered):
+                progress = [{"index": i, "status": "pending"} for i in range(1, total + 1)]
+                for item in rendered:
+                    progress[item["index"] - 1] = {
+                        "index": item["index"], "status": "rendered",
+                        "start_seconds": item["start"], "end_seconds": item["end"],
+                        "duration_seconds": item["duration_seconds"], "reason": item["reason"]
+                    }
+                with db() as progress_conn:
+                    progress_conn.execute(
+                        "UPDATE twitch_highlights.segment_jobs SET segments=%s, updated_at=now() WHERE id=%s AND status='analyzing'",
+                        (json.dumps(progress, ensure_ascii=False), segment_job_id)
+                    )
+
             segments = create_segments_from_clips(
-                source, clips_for_segments, folder, segment_mode=segment_mode
+                source, clips_for_segments, folder, segment_mode=segment_mode,
+                progress_callback=save_render_progress
             )
             results = []
+            progress_items = [{
+                "index": i, "status": "rendered",
+                "start_seconds": segment["start"], "end_seconds": segment["end"],
+                "duration_seconds": segment["duration_seconds"], "reason": segment["reason"]
+            } for i, segment in enumerate(segments, 1)]
             for index, segment in enumerate(segments, 1):
                 with db() as conn:
                     current = conn.execute(
@@ -1814,14 +1836,22 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
                     if char not in '<>:"/\\|?*' and ord(char) >= 32
                 ).strip(" .")
                 safe_name = " ".join(safe_name.split())[:120].rstrip(" .") or f"segment-{display_number}"
-                results.append({
+                uploaded_item = {
                     "index": index, "filename": f"{safe_name}.mp4",
                     "display_number": display_number, "storage_uri": uri,
                     "start_seconds": segment["start"], "end_seconds": segment["end"],
                     "duration_seconds": segment["duration_seconds"],
                     "reason": segment["reason"],
-                    "boundary_confidence": segment.get("boundary_confidence", 1.0)
-                })
+                    "boundary_confidence": segment.get("boundary_confidence", 1.0),
+                    "status": "uploaded"
+                }
+                results.append(uploaded_item)
+                progress_items[index - 1] = uploaded_item
+                with db() as progress_conn:
+                    progress_conn.execute(
+                        "UPDATE twitch_highlights.segment_jobs SET segments=%s, updated_at=now() WHERE id=%s AND status='analyzing'",
+                        (json.dumps(progress_items, ensure_ascii=False), segment_job_id)
+                    )
             with db() as conn:
                 conn.execute(
                     """UPDATE twitch_highlights.segment_jobs
@@ -2130,7 +2160,7 @@ def list_segment_jobs(x_worker_secret: str = Header(default=""), x_client_key: s
     with db() as conn:
         rows = conn.execute(
             """SELECT sj.id, sj.source_job_id, sj.status, sj.segments, sj.error_message,
-                      sj.created_at, sj.updated_at, j.stream_title, sj.segment_mode
+                      sj.created_at, sj.updated_at, j.stream_title, sj.segment_mode, sj.worker_id
                FROM twitch_highlights.segment_jobs sj
                JOIN twitch_highlights.jobs j ON j.id=sj.source_job_id
                WHERE j.client_key_hash=%s
@@ -2140,9 +2170,14 @@ def list_segment_jobs(x_worker_secret: str = Header(default=""), x_client_key: s
     return {"segment_jobs": [{
         "id": str(r[0]), "source_job_id": str(r[1]), "status": r[2],
         "segments": [
-            {**item, "download_url": make_segment_download_url(str(r[0]), int(item["index"]))}
+            {**item, "download_url": make_segment_download_url(str(r[0]), int(item["index"]))
+             if item.get("storage_uri") else None}
             for item in (r[3] or [])
         ],
+        "processed_segments": sum(1 for item in (r[3] or [])
+                                  if item.get("status") in ("rendered", "uploaded") or item.get("storage_uri")),
+        "total_segments": len(r[3] or []),
+        "worker_id": r[9] or "primary",
         "error": r[4], "created_at": r[5].isoformat(), "updated_at": r[6].isoformat(),
         "stream_title": r[7], "segment_mode": r[8],
         "zip_download_url": make_segment_zip_url(str(r[0])) if r[2] == "completed" and r[3] else None
