@@ -446,13 +446,27 @@ def create_segments(source: Path, duration: int, folder: Path, segment_mode: str
     return outputs
 
 
+def _detect_silence_points(source: Path):
+    """Return midpoints of quiet audio intervals in the montage timeline."""
+    proc = subprocess.run([
+        "ffmpeg", "-hide_banner", "-nostats", "-i", str(source),
+        "-vn", "-af", "silencedetect=noise=-32dB:d=1.0",
+        "-f", "null", "-"
+    ], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    import re
+    starts = [float(x) for x in re.findall(r"silence_start: ([0-9.]+)", proc.stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end: ([0-9.]+)", proc.stderr)]
+    points = []
+    for start, end in zip(starts, ends):
+        if end - start >= 1.0:
+            points.append((start + end) / 2.0)
+    return points
+
+
 def create_segments_from_clips(source: Path, source_clips, folder: Path,
                                segment_mode: str = "long"):
-    """Build segment videos by grouping the already-selected highlight clips.
-
-    The input source is the existing highlights montage. Its clip order matches
-    twitch_highlights.clips.position, so cumulative clip durations map each
-    original selected clip onto the montage timeline. No Gemini calls are made.
+    """Group highlight clips; when a whole next clip would exceed the limit,
+    use a quiet point inside that clip as the segment boundary.
     """
     if segment_mode == "short":
         min_length, max_length, target_length = 60.0, 180.0, 150.0
@@ -464,12 +478,12 @@ def create_segments_from_clips(source: Path, source_clips, folder: Path,
     normalized = []
     for item in source_clips or []:
         try:
-            start = float(item["start_seconds"])
-            end = float(item["end_seconds"])
+            clip_start = float(item["start_seconds"])
+            clip_end = float(item["end_seconds"])
             position = int(item["position"])
         except (KeyError, TypeError, ValueError):
             continue
-        length = end - start
+        length = clip_end - clip_start
         if length > 0:
             normalized.append({
                 "position": position, "duration": length,
@@ -479,47 +493,64 @@ def create_segments_from_clips(source: Path, source_clips, folder: Path,
     if not normalized:
         raise RuntimeError("Для этого проекта не найдены исходные клипы лучших моментов")
 
-    # Convert ordered clip durations into offsets on the already-rendered montage.
+    # The montage is a concatenation of the stored clips in position order.
     edges = [0.0]
     for item in normalized:
         edges.append(edges[-1] + item["duration"])
     total = edges[-1]
     if total <= max_length:
-        groups = [(0, len(normalized))]
+        groups = [(0.0, total)]
     else:
-        # Dynamic programming partitions only between complete source clips.
-        # Minimize deviation from the preferred duration while respecting limits.
-        best = [None] * (len(normalized) + 1)
+        quiet_points = _detect_silence_points(source)
+        # Clip ends are preferred; silence points let us safely trim the next
+        # clip when its full duration would push a segment past the hard limit.
+        candidates = {round(point, 2): ("quiet", 1.0) for point in quiet_points
+                      if 0 < point < total}
+        for point in edges[1:-1]:
+            candidates.setdefault(round(point, 2), ("clip_end", 0.0))
+        points = sorted(candidates)
+        best = [None] * (len(points) + 1)
         best[0] = (0.0, [])
-        for i in range(len(normalized)):
+        positions = [0.0] + points
+        for i in range(len(positions) - 1):
             if best[i] is None:
                 continue
             score, path = best[i]
-            for j in range(i + 1, len(normalized) + 1):
-                length = edges[j] - edges[i]
+            for j in range(i + 1, len(positions)):
+                length = positions[j] - positions[i]
                 if length > max_length:
                     break
-                if length < min_length:
+                if length < min_length and positions[j] < total - 0.02:
                     continue
-                new_score = score + abs(length - target_length)
+                kind, confidence = candidates.get(round(positions[j], 2), ("end", 1.0))
+                # Prefer a quiet point close to target; clip ends remain viable.
+                penalty = abs(length - target_length) + (0.0 if kind == "quiet" else 7.0)
+                new_score = score + penalty
                 if best[j] is None or new_score < best[j][0]:
-                    best[j] = (new_score, path + [(i, j)])
+                    best[j] = (new_score, path + [j])
         if best[-1] is None:
-            if total < min_length:
-                groups = [(0, len(normalized))]
-            else:
-                raise RuntimeError(
-                    f"Не удалось сгруппировать целые клипы в диапазон "
-                    f"{int(min_length)}–{int(max_length)} секунд. "
-                    "Границы исходных клипов не будут разрезаться."
-                )
+            # Fallback still respects the hard maximum. If no quiet point exists,
+            # cut at the maximum rather than fail the entire task or exceed the cap.
+            groups = []
+            cursor = 0.0
+            while total - cursor > max_length:
+                cut = cursor + max_length
+                eligible = [p for p in quiet_points
+                            if cursor + min_length <= p <= cut and p > cursor + 1]
+                if eligible:
+                    cut = min(eligible, key=lambda p: abs(p - (cursor + target_length)))
+                groups.append((cursor, cut))
+                cursor = cut
+            if total > cursor:
+                groups.append((cursor, total))
         else:
-            groups = best[-1][1]
+            indexes = [0] + best[-1][1]
+            groups = [(positions[a], positions[b]) for a, b in zip(indexes, indexes[1:])]
 
     outputs = []
-    for index, (first, last) in enumerate(groups, 1):
-        start = edges[first]
-        end = edges[last]
+    for index, (start, end) in enumerate(groups, 1):
+        if end - start > max_length + 0.02:
+            raise RuntimeError("Внутренняя ошибка: длительность сегмента превышает установленный лимит")
         output = folder / f"segment-{index:03d}.mp4"
         run([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
@@ -530,20 +561,22 @@ def create_segments_from_clips(source: Path, source_clips, folder: Path,
             "-c:a", "aac", "-b:a", "160k",
             "-movflags", "+faststart", str(output)
         ])
+        included = [clip for clip in normalized
+                    if edges[normalized.index(clip)] < end and edges[normalized.index(clip) + 1] > start]
         reasons = []
-        for clip in normalized[first:last]:
+        for clip in included:
             if clip["reason"] not in reasons:
                 reasons.append(clip["reason"])
+        boundary_is_quiet = any(abs(point - end) <= 0.6 for point in quiet_points) if total > max_length else False
         outputs.append({
             "path": output,
             "start": round(start, 2),
             "end": round(end, 2),
             "duration_seconds": round(end - start, 2),
-            "reason": "Собрано из " + str(last - first) + " готовых клипов: " + "; ".join(reasons[:3]),
-            "boundary_confidence": 1.0
+            "reason": ("Обрезано на тихом участке; " if boundary_is_quiet else "") +
+                      "Собрано из клипов: " + "; ".join(reasons[:3]),
+            "boundary_confidence": 0.95 if boundary_is_quiet else 1.0
         })
-        logger.info(
-            "Rendered segment %s/%s from existing highlight clips %s-%s (%.1fs), no Gemini analysis",
-            index, len(groups), first + 1, last, end - start
-        )
+        logger.info("Rendered segment %s/%s (%.1fs); quiet boundary=%s",
+                    index, len(groups), end - start, boundary_is_quiet)
     return outputs
