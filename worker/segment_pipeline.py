@@ -469,7 +469,7 @@ def create_segments_from_clips(source: Path, source_clips, folder: Path,
     use a quiet point inside that clip as the segment boundary.
     """
     if segment_mode == "short":
-        min_length, max_length, target_length = 60.0, 180.0, 150.0
+        min_length, max_length, target_length = 60.0, 175.0, 150.0
     elif segment_mode == "long":
         min_length, max_length, target_length = 240.0, 360.0, 300.0
     else:
