@@ -508,6 +508,7 @@ def create_segments_from_clips(source: Path, source_clips, folder: Path,
                       if 0 < point < total}
         for point in edges[1:-1]:
             candidates.setdefault(round(point, 2), ("clip_end", 0.0))
+        candidates[round(total, 2)] = ("end", 1.0)
         points = sorted(candidates)
         best = [None] * (len(points) + 1)
         best[0] = (0.0, [])
@@ -561,8 +562,8 @@ def create_segments_from_clips(source: Path, source_clips, folder: Path,
             "-c:a", "aac", "-b:a", "160k",
             "-movflags", "+faststart", str(output)
         ])
-        included = [clip for clip in normalized
-                    if edges[normalized.index(clip)] < end and edges[normalized.index(clip) + 1] > start]
+        included = [clip for clip_index, clip in enumerate(normalized)
+                    if edges[clip_index] < end and edges[clip_index + 1] > start]
         reasons = []
         for clip in included:
             if clip["reason"] not in reasons:
