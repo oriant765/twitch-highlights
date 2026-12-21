@@ -196,3 +196,21 @@ body[data-theme="light"] .segment-name-options p strong{color:#187f78}
 
 .segment-mode-option{margin-top:20px}.segment-mode-option>label{display:block;margin-bottom:9px;font:700 10px 'DM Mono';letter-spacing:.8px;color:#aab1c3}
 body[data-theme="light"] .segment-mode-option>label{color:#718783}
+
+
+/* Live segmentation progress */
+.segment-worker-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  margin-top: 16px; padding: 11px 13px;
+  border: 1px solid var(--line, rgba(120, 140, 150, .2));
+  border-radius: 10px; background: var(--surface-soft, rgba(120, 140, 150, .06));
+}
+.segment-worker-meta span, .segment-progress .counter-row span {
+  color: var(--muted); font-size: 10px; letter-spacing: .1em; font-weight: 700;
+}
+.segment-worker-meta strong { font-size: 13px; }
+.segment-progress { margin-top: 13px; }
+.segment-progress .counter-row { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.segment-progress .counter-row strong { font-size: 12px; font-variant-numeric: tabular-nums; }
+.segment-progress-track { height: 7px; overflow: hidden; border-radius: 99px; background: var(--line, rgba(120, 140, 150, .2)); }
+.segment-progress-track span { display: block; height: 100%; border-radius: inherit; background: var(--accent, #36a895); transition: width .25s ease; }
