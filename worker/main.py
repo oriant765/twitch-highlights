@@ -1187,6 +1187,12 @@ def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: 
         target_percent, target_seconds, source_duration
     )
     clips = select_highlights(transcript, source_duration, target_seconds, vision_analysis.get("events", []))
+    # Persisted clip boundaries are integer seconds; render with those exact
+    # same boundaries so later segmentation can map complete clips onto the
+    # montage timeline without cumulative timestamp drift.
+    for clip in clips:
+        clip["start"] = int(clip["start"])
+        clip["end"] = max(clip["start"] + 1, int(clip["end"]))
     with db() as conn:
         conn.execute("DELETE FROM twitch_highlights.clips WHERE job_id = %s", (job_id,))
         for position, clip in enumerate(clips, 1):
