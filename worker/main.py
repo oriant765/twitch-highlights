@@ -1767,6 +1767,14 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
             )
             results = []
             for index, segment in enumerate(segments, 1):
+                with db() as conn:
+                    current = conn.execute(
+                        "SELECT status FROM twitch_highlights.segment_jobs WHERE id=%s",
+                        (segment_job_id,)
+                    ).fetchone()
+                if not current or current[0] != "analyzing":
+                    logger.info("Segment job %s was cancelled; stopping before upload", segment_job_id)
+                    return
                 uri = f"hf://buckets/{HF_BUCKET}/segments/{segment_job_id}/segment-{index:03d}.mp4"
                 upload_to_hf(segment["path"], uri)
                 display_number = start_number + index - 1
@@ -1788,13 +1796,20 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
                 conn.execute(
                     """UPDATE twitch_highlights.segment_jobs
                        SET status='completed', segments=%s, error_message=NULL, updated_at=now()
-                       WHERE id=%s""",
+                       WHERE id=%s AND status='analyzing'""",
                     (json.dumps(results, ensure_ascii=False), segment_job_id)
                 )
     except Exception as exc:
         logger.exception("Segment job %s failed", segment_job_id)
         try:
             with db() as conn:
+                current = conn.execute(
+                    "SELECT status FROM twitch_highlights.segment_jobs WHERE id=%s",
+                    (segment_job_id,)
+                ).fetchone()
+                if not current or current[0] != "analyzing":
+                    logger.info("Segment job %s already cancelled; preserving its status", segment_job_id)
+                    return
                 owner = conn.execute(
                     """SELECT j.user_id
                        FROM twitch_highlights.segment_jobs sj
@@ -1808,7 +1823,7 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
                 conn.execute(
                     """UPDATE twitch_highlights.segment_jobs
                        SET status='failed', error_message=%s, updated_at=now()
-                       WHERE id=%s""",
+                       WHERE id=%s AND status='analyzing'""",
                     (str(exc)[:4000], segment_job_id)
                 )
         except Exception:
