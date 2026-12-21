@@ -444,3 +444,106 @@ def create_segments(source: Path, duration: int, folder: Path, segment_mode: str
             index = futures[future]
             outputs[index - 1]["description"] = future.result()
     return outputs
+
+
+def create_segments_from_clips(source: Path, source_clips, folder: Path,
+                               segment_mode: str = "long"):
+    """Build segment videos by grouping the already-selected highlight clips.
+
+    The input source is the existing highlights montage. Its clip order matches
+    twitch_highlights.clips.position, so cumulative clip durations map each
+    original selected clip onto the montage timeline. No Gemini calls are made.
+    """
+    if segment_mode == "short":
+        min_length, max_length, target_length = 60.0, 180.0, 150.0
+    elif segment_mode == "long":
+        min_length, max_length, target_length = 240.0, 360.0, 300.0
+    else:
+        raise RuntimeError("Некорректный режим длительности сегментов")
+
+    normalized = []
+    for item in source_clips or []:
+        try:
+            start = float(item["start_seconds"])
+            end = float(item["end_seconds"])
+            position = int(item["position"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        length = end - start
+        if length > 0:
+            normalized.append({
+                "position": position, "duration": length,
+                "reason": str(item.get("reason") or "Фрагмент из большого видео лучших моментов")[:300]
+            })
+    normalized.sort(key=lambda item: item["position"])
+    if not normalized:
+        raise RuntimeError("Для этого проекта не найдены исходные клипы лучших моментов")
+
+    # Convert ordered clip durations into offsets on the already-rendered montage.
+    edges = [0.0]
+    for item in normalized:
+        edges.append(edges[-1] + item["duration"])
+    total = edges[-1]
+    if total <= max_length:
+        groups = [(0, len(normalized))]
+    else:
+        # Dynamic programming partitions only between complete source clips.
+        # Minimize deviation from the preferred duration while respecting limits.
+        best = [None] * (len(normalized) + 1)
+        best[0] = (0.0, [])
+        for i in range(len(normalized)):
+            if best[i] is None:
+                continue
+            score, path = best[i]
+            for j in range(i + 1, len(normalized) + 1):
+                length = edges[j] - edges[i]
+                if length > max_length:
+                    break
+                if length < min_length:
+                    continue
+                new_score = score + abs(length - target_length)
+                if best[j] is None or new_score < best[j][0]:
+                    best[j] = (new_score, path + [(i, j)])
+        if best[-1] is None:
+            if total < min_length:
+                groups = [(0, len(normalized))]
+            else:
+                raise RuntimeError(
+                    f"Не удалось сгруппировать целые клипы в диапазон "
+                    f"{int(min_length)}–{int(max_length)} секунд. "
+                    "Границы исходных клипов не будут разрезаться."
+                )
+        else:
+            groups = best[-1][1]
+
+    outputs = []
+    for index, (first, last) in enumerate(groups, 1):
+        start = edges[first]
+        end = edges[last]
+        output = folder / f"segment-{index:03d}.mp4"
+        run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", f"{start:.3f}", "-i", str(source),
+            "-t", f"{end - start:.3f}",
+            "-map", "0:v:0", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-c:a", "aac", "-b:a", "160k",
+            "-movflags", "+faststart", str(output)
+        ])
+        reasons = []
+        for clip in normalized[first:last]:
+            if clip["reason"] not in reasons:
+                reasons.append(clip["reason"])
+        outputs.append({
+            "path": output,
+            "start": round(start, 2),
+            "end": round(end, 2),
+            "duration_seconds": round(end - start, 2),
+            "reason": "Собрано из " + str(last - first) + " готовых клипов: " + "; ".join(reasons[:3]),
+            "boundary_confidence": 1.0
+        })
+        logger.info(
+            "Rendered segment %s/%s from existing highlight clips %s-%s (%.1fs), no Gemini analysis",
+            index, len(groups), first + 1, last, end - start
+        )
+    return outputs
