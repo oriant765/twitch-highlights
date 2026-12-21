@@ -28,7 +28,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, HttpUrl
 from groq_pipeline import prepare_groq_chunks, transcribe_pending_chunks
 from gemini_video_pipeline import analyze_video, GeminiKeysExhausted
-from segment_pipeline import create_segments
+from segment_pipeline import create_segments_from_clips
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("twitch-highlights-worker")
@@ -1743,7 +1743,22 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
             folder = Path(tmp)
             source = folder / "highlights-source.mp4"
             download_from_hf(source_uri, source)
-            segments = create_segments(source, int(duration), folder, segment_mode=segment_mode)
+            with db() as conn:
+                source_clips = conn.execute(
+                    """SELECT start_seconds, end_seconds, position, reason
+                       FROM twitch_highlights.clips
+                       WHERE job_id = %s
+                       ORDER BY position""",
+                    (source_job_id,)
+                ).fetchall()
+            clips_for_segments = [
+                {"start_seconds": row[0], "end_seconds": row[1],
+                 "position": row[2], "reason": row[3]}
+                for row in source_clips
+            ]
+            segments = create_segments_from_clips(
+                source, clips_for_segments, folder, segment_mode=segment_mode
+            )
             results = []
             for index, segment in enumerate(segments, 1):
                 uri = f"hf://buckets/{HF_BUCKET}/segments/{segment_job_id}/segment-{index:03d}.mp4"
