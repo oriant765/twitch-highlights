@@ -464,7 +464,7 @@ def _detect_silence_points(source: Path):
 
 
 def create_segments_from_clips(source: Path, source_clips, folder: Path,
-                               segment_mode: str = "long"):
+                               segment_mode: str = "long", progress_callback=None):
     """Group highlight clips; when a whole next clip would exceed the limit,
     use a quiet point inside that clip as the segment boundary.
     """
@@ -549,6 +549,8 @@ def create_segments_from_clips(source: Path, source_clips, folder: Path,
             groups = [(positions[a], positions[b]) for a, b in zip(indexes, indexes[1:])]
 
     outputs = []
+    if progress_callback:
+        progress_callback(len(groups), [])
     for index, (start, end) in enumerate(groups, 1):
         if end - start > max_length + 0.02:
             raise RuntimeError("Внутренняя ошибка: длительность сегмента превышает установленный лимит")
@@ -580,4 +582,12 @@ def create_segments_from_clips(source: Path, source_clips, folder: Path,
         })
         logger.info("Rendered segment %s/%s (%.1fs); quiet boundary=%s",
                     index, len(groups), end - start, boundary_is_quiet)
+        if progress_callback:
+            progress_callback(len(groups), [
+                {
+                    "index": i, "start": item["start"], "end": item["end"],
+                    "duration_seconds": item["duration_seconds"], "reason": item["reason"]
+                }
+                for i, item in enumerate(outputs, 1)
+            ])
     return outputs
