@@ -294,6 +294,7 @@ def _transcribe_groq_chunk(row, key, key_index, key_count, folder, db_fn, downlo
                    WHERE id = %s""",
                 (json.dumps(segments, ensure_ascii=False), chunk_id)
             )
+        time.sleep(3.1)  # Preserve the existing per-key request pacing.
         return chunk_index, True
     except RuntimeError as exc:
         if str(exc) == "GROQ_KEY_RATE_LIMIT":
