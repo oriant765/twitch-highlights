@@ -214,3 +214,14 @@ body[data-theme="light"] .segment-mode-option>label{color:#718783}
 .segment-progress .counter-row strong { font-size: 12px; font-variant-numeric: tabular-nums; }
 .segment-progress-track { height: 7px; overflow: hidden; border-radius: 99px; background: var(--line, rgba(120, 140, 150, .2)); }
 .segment-progress-track span { display: block; height: 100%; border-radius: inherit; background: var(--accent, #36a895); transition: width .25s ease; }
+
+
+/* Support contacts in the site footer */
+.site-footer{align-items:center;gap:18px;flex-wrap:wrap;border-top:1px solid #ffffff12;margin-top:34px}
+.footer-support{display:flex;align-items:center;justify-content:flex-end;gap:8px 14px;flex-wrap:wrap;color:#858ca0;font:10px Manrope;letter-spacing:0}
+.footer-support a{color:#c4b5fd;text-decoration:none;letter-spacing:0}
+.footer-support a:hover{text-decoration:underline}
+body[data-theme="light"] .site-footer{border-color:#dcebe8}
+body[data-theme="light"] .footer-support{color:#718783}
+body[data-theme="light"] .footer-support a{color:#187f78}
+@media(max-width:650px){.site-footer{align-items:flex-start;flex-direction:column}.footer-support{justify-content:flex-start;align-items:flex-start;flex-direction:column;gap:8px}}
