@@ -468,7 +468,7 @@ function App() {
         {accountNotice && <div className={'notice '+(accountNoticeError?'error':'success')}>{accountNotice}</div>}
       </section>
     </div>}
-    <footer className="site-footer"><span>© 2026 ORIANT</span><div className="footer-support"><span>При возникновении ошибок или вопросов обращайтесь:</span><a href="https://t.me/oriant_oda" target="_blank" rel="noreferrer">@oriant_oda</a><a href="mailto:oriant765+support@gmail.com">oriant765+support@gmail.com</a></div></footer>
+    <footer className="site-footer"><span>© 2026 ORIANT</span><div className="footer-support"><span>При возникновении ошибок или вопросов обращайтесь:</span><a href="https://t.me/oriant_oda" target="_blank" rel="noreferrer">@oriant_oda</a><a href="mailto:oriant765@hotmail.com">oriant765@hotmail.com</a></div></footer>
   </main>;
 }
 createRoot(document.getElementById('root')).render(<App/>);
