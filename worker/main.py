@@ -45,6 +45,8 @@ app.add_middleware(
 )
 WORKER_API_SECRET = os.getenv("WORKER_API_SECRET", "")
 WORKER_ID = os.getenv("WORKER_ID", "primary").strip().lower()
+# One CPU/memory-heavy pipeline at a time per worker; shared by highlights and segmentation.
+WORKER_TASK_LOCK = threading.Lock()
 SECONDARY_WORKER_URL = os.getenv("SECONDARY_WORKER_URL", "").rstrip("/")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "")
@@ -1214,6 +1216,7 @@ def finish_job(job_id: str, source: Path, source_duration: int, target_seconds: 
 
 
 def process_job(job_id: str, vod_url: str, target_percent: int, quality: str, uploaded_path: str = ""):
+    WORKER_TASK_LOCK.acquire()
     job_id = str(job_id)
     stop_heartbeat = threading.Event()
     heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat, job_id), daemon=True)
@@ -1284,9 +1287,11 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str, up
             logger.warning("Keepalive thread for job %s did not stop within 6 seconds", job_id)
         if uploaded_path:
             Path(uploaded_path).unlink(missing_ok=True)
+        WORKER_TASK_LOCK.release()
 
 
 def resume_job(job_id: str):
+    WORKER_TASK_LOCK.acquire()
     job_id = str(job_id)
     stop_heartbeat = threading.Event()
     heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat, job_id), daemon=True)
@@ -1329,6 +1334,7 @@ def resume_job(job_id: str):
         heartbeat.join(timeout=6)
         if heartbeat.is_alive():
             logger.warning("Keepalive thread for resumed job %s did not stop within 6 seconds", job_id)
+        WORKER_TASK_LOCK.release()
 
 
 @app.on_event("startup")
@@ -1716,6 +1722,7 @@ def keep_segment_job_updated(segment_job_id: str, stop: threading.Event):
 
 
 def process_segment_job(segment_job_id: str, source_job_id: str):
+    WORKER_TASK_LOCK.acquire()
     stop = threading.Event()
     heartbeat = threading.Thread(target=keep_worker_awake, args=(stop,), daemon=True)
     segment_heartbeat = threading.Thread(
@@ -1832,6 +1839,7 @@ def process_segment_job(segment_job_id: str, source_job_id: str):
         stop.set()
         heartbeat.join(timeout=6)
         segment_heartbeat.join(timeout=6)
+        WORKER_TASK_LOCK.release()
 
 
 async def recover_interrupted_segment_jobs():
