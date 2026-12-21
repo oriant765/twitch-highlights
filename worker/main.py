@@ -77,6 +77,10 @@ class JobRequest(BaseModel):
 class InternalProcessJobRequest(BaseModel):
     job_id: str
 
+
+class InternalProcessSegmentJobRequest(BaseModel):
+    segment_job_id: str
+
 def db():
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL is not configured")
@@ -1474,6 +1478,25 @@ def internal_keepalive(x_worker_secret: str = Header(default="")):
     return {"ok": True, "worker_id": WORKER_ID}
 
 
+@app.post("/internal/process-segment-job", status_code=202)
+def internal_process_segment_job(
+    payload: InternalProcessSegmentJobRequest,
+    background: BackgroundTasks,
+    x_worker_secret: str = Header(default="")
+):
+    require_secret(x_worker_secret)
+    with db() as conn:
+        row = conn.execute(
+            """SELECT source_job_id FROM twitch_highlights.segment_jobs
+               WHERE id=%s AND worker_id=%s AND status='queued'""",
+            (payload.segment_job_id, WORKER_ID)
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=409, detail="Segmentation job is not queued for this worker")
+    background.add_task(process_segment_job, payload.segment_job_id, str(row[0]))
+    return {"accepted": True, "worker_id": WORKER_ID}
+
+
 @app.post("/internal/process-job", status_code=202)
 def internal_process_job(
     payload: InternalProcessJobRequest,
@@ -2031,15 +2054,36 @@ def create_segment_job(payload: dict, background: BackgroundTasks,
     segment_mode = payload.get("segment_mode", "long")
     if segment_mode not in ("short", "long"):
         raise HTTPException(status_code=400, detail="Некорректный режим длительности сегментов")
+    assigned_worker = "primary"
     with db() as conn:
+        # Keep worker selection consistent with highlight-job dispatch.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('twitch_highlights_worker_dispatch'))")
         source = conn.execute(
-            """SELECT status, output_storage_uri, output_duration_seconds, user_id, worker_id
+            """SELECT status, output_storage_uri, output_duration_seconds, user_id
                FROM twitch_highlights.jobs WHERE id=%s AND client_key_hash=%s
                FOR UPDATE""",
             (source_job_id, owner_hash)
         ).fetchone()
         if not source or source[0] != "completed" or not source[1] or not source[2]:
             raise HTTPException(status_code=409, detail="Выбери проект с готовым видео, доступным в хранилище")
+        if SECONDARY_WORKER_URL:
+            loads = dict(conn.execute(
+                """SELECT worker_id, sum(load_count)::int
+                   FROM (
+                     SELECT COALESCE(worker_id, 'primary') AS worker_id, count(*) AS load_count
+                     FROM twitch_highlights.jobs
+                     WHERE status IN ('queued', 'starting', 'downloading', 'analyzing', 'rendering', 'uploading')
+                     GROUP BY 1
+                     UNION ALL
+                     SELECT COALESCE(worker_id, 'primary') AS worker_id, count(*) AS load_count
+                     FROM twitch_highlights.segment_jobs
+                     WHERE status IN ('queued', 'analyzing', 'uploading')
+                     GROUP BY 1
+                   ) active
+                   GROUP BY worker_id"""
+            ).fetchall())
+            if int(loads.get("secondary", 0) or 0) < int(loads.get("primary", 0) or 0):
+                assigned_worker = "secondary"
         segment_id = str(uuid.uuid4())
         if source[3]:
             reserve_user_credit(conn, source[3], "segments", "segment_job_start", segment_id)
@@ -2047,10 +2091,36 @@ def create_segment_job(payload: dict, background: BackgroundTasks,
             """INSERT INTO twitch_highlights.segment_jobs
                (id, source_job_id, status, name_template, start_number, segment_mode, worker_id)
                VALUES (%s,%s,'queued',%s,%s,%s,%s)""",
-            (segment_id, source_job_id, name_template, start_number, segment_mode, source[4] or WORKER_ID)
+            (segment_id, source_job_id, name_template, start_number, segment_mode, assigned_worker)
         )
-    background.add_task(process_segment_job, segment_id, source_job_id)
-    return {"id": segment_id, "status": "queued"}
+
+    if assigned_worker == "secondary":
+        try:
+            response = httpx.post(
+                f"{SECONDARY_WORKER_URL}/internal/process-segment-job",
+                json={"segment_job_id": segment_id},
+                headers={"x-worker-secret": WORKER_API_SECRET},
+                timeout=15
+            )
+            response.raise_for_status()
+            logger.info("Dispatched segmentation %s to secondary worker", segment_id)
+        except Exception as exc:
+            logger.warning("Secondary segmentation dispatch failed for %s: %s", segment_id, exc)
+            # If secondary did not claim it, move it back to primary atomically.
+            with db() as conn:
+                fallback = conn.execute(
+                    """UPDATE twitch_highlights.segment_jobs
+                       SET worker_id='primary', updated_at=now()
+                       WHERE id=%s AND worker_id='secondary' AND status='queued'
+                       RETURNING id""",
+                    (segment_id,)
+                ).fetchone()
+            if fallback:
+                assigned_worker = "primary"
+                background.add_task(process_segment_job, segment_id, source_job_id)
+    else:
+        background.add_task(process_segment_job, segment_id, source_job_id)
+    return {"id": segment_id, "status": "queued", "worker_id": assigned_worker}
 
 
 @app.get("/segment-jobs")
