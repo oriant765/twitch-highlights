@@ -1394,6 +1394,14 @@ def ensure_schema():
             ADD COLUMN IF NOT EXISTS start_number integer NOT NULL DEFAULT 1""")
         conn.execute("""ALTER TABLE twitch_highlights.segment_jobs
             ADD COLUMN IF NOT EXISTS segment_mode text NOT NULL DEFAULT 'long'""")
+        conn.execute("""ALTER TABLE twitch_highlights.segment_jobs
+            ADD COLUMN IF NOT EXISTS worker_id text""")
+        conn.execute("""UPDATE twitch_highlights.segment_jobs sj
+            SET worker_id = COALESCE(j.worker_id, 'primary')
+            FROM twitch_highlights.jobs j
+            WHERE sj.source_job_id = j.id AND sj.worker_id IS NULL""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS segment_jobs_worker_recovery_idx
+            ON twitch_highlights.segment_jobs (worker_id, status, updated_at)""")
         conn.execute("""UPDATE twitch_highlights.jobs
             SET completed_at = updated_at
             WHERE status = 'completed' AND completed_at IS NULL""")
@@ -1799,12 +1807,13 @@ async def recover_interrupted_segment_jobs():
                 rows = conn.execute(
                     """SELECT id, source_job_id
                        FROM twitch_highlights.segment_jobs
-                       WHERE (status='queued' AND created_at < now() - interval '45 seconds')
-                          OR (status='analyzing' AND updated_at < now() - interval '4 minutes')
+                       WHERE worker_id = %s
+                         AND ((status='queued' AND created_at < now() - interval '45 seconds')
+                          OR (status='analyzing' AND updated_at < now() - interval '4 minutes'))
                        ORDER BY created_at
-                       LIMIT 3
+                       LIMIT 1
                        FOR UPDATE SKIP LOCKED"""
-                ).fetchall()
+                , (WORKER_ID,)).fetchall()
                 for segment_id, _source_id in rows:
                     conn.execute(
                         """UPDATE twitch_highlights.segment_jobs
@@ -1980,7 +1989,7 @@ def create_segment_job(payload: dict, background: BackgroundTasks,
         raise HTTPException(status_code=400, detail="Некорректный режим длительности сегментов")
     with db() as conn:
         source = conn.execute(
-            """SELECT status, output_storage_uri, output_duration_seconds, user_id
+            """SELECT status, output_storage_uri, output_duration_seconds, user_id, worker_id
                FROM twitch_highlights.jobs WHERE id=%s AND client_key_hash=%s
                FOR UPDATE""",
             (source_job_id, owner_hash)
@@ -1992,9 +2001,9 @@ def create_segment_job(payload: dict, background: BackgroundTasks,
             reserve_user_credit(conn, source[3], "segments", "segment_job_start", segment_id)
         conn.execute(
             """INSERT INTO twitch_highlights.segment_jobs
-               (id, source_job_id, status, name_template, start_number, segment_mode)
-               VALUES (%s,%s,'queued',%s,%s,%s)""",
-            (segment_id, source_job_id, name_template, start_number, segment_mode)
+               (id, source_job_id, status, name_template, start_number, segment_mode, worker_id)
+               VALUES (%s,%s,'queued',%s,%s,%s,%s)""",
+            (segment_id, source_job_id, name_template, start_number, segment_mode, source[4] or WORKER_ID)
         )
     background.add_task(process_segment_job, segment_id, source_job_id)
     return {"id": segment_id, "status": "queued"}
