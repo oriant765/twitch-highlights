@@ -225,3 +225,14 @@ body[data-theme="light"] .site-footer{border-color:#dcebe8}
 body[data-theme="light"] .footer-support{color:#718783}
 body[data-theme="light"] .footer-support a{color:#187f78}
 @media(max-width:650px){.site-footer{align-items:flex-start;flex-direction:column}.footer-support{justify-content:flex-start;align-items:flex-start;flex-direction:column;gap:8px}}
+
+
+/* Temporary service status notice */
+.service-notice{display:flex;align-items:flex-start;gap:13px;margin:0 0 24px;padding:16px 18px;border:1px solid #e3a34b66;border-radius:10px;background:linear-gradient(110deg,#a86a1b1c,#a86a1b08);color:#f4d5a5}
+.service-notice-icon{flex:0 0 25px;width:25px;height:25px;display:grid;place-items:center;border-radius:50%;background:#d9943526;color:#f0b65f;font:800 15px 'DM Mono'}
+.service-notice strong{display:block;font:700 11px 'DM Mono';letter-spacing:.45px;color:#f4c77f}
+.service-notice p{margin:6px 0 0;color:#c5b69e;font-size:11px;line-height:1.65}
+body[data-theme="light"] .service-notice{border-color:#e8c58e;background:linear-gradient(110deg,#fff7e8,#fffaf2);color:#80521c}
+body[data-theme="light"] .service-notice-icon{background:#f8e6c6;color:#9a641e}
+body[data-theme="light"] .service-notice strong{color:#8a591b}
+body[data-theme="light"] .service-notice p{color:#806c51}
