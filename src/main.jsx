@@ -368,6 +368,10 @@ function App() {
       <p className="lead">Монтажёр анализирует речь и кадры, чтобы находить диалоги, реакции и игровые события.</p>
       <div className="stats"><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
     </section>
+    <div className="service-notice" role="status" aria-live="polite">
+      <span className="service-notice-icon" aria-hidden="true">!</span>
+      <div><strong>Временные неполадки на серверах</strong><p>Некоторые функции сайта могут работать нестабильно или быть временно недоступны. Мы уже занимаемся устранением проблемы. Спасибо за понимание.</p></div>
+    </div>
     {activeTab === 'new' && (
     <section className="panel">
       <div className="panel-head"><div><span className="step">01</span><h2>Новый проект</h2></div><span className="private">● PRIVATE PROCESSING</span></div>
