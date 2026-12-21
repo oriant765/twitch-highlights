@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import httpx
@@ -238,99 +239,41 @@ def _reserve_audio(job_id, chunk_id, audio_seconds, db_fn):
         return True, None
 
 
-def _call_groq(audio_path: Path, db_fn):
-    keys = _configured_groq_keys()
-    if not keys:
-        raise RuntimeError("Ключи Groq не настроены в Railway (GROQ_API_KEY, GROQ_API_KEY_2 и далее)")
+def _call_groq(audio_path: Path, db_fn, key: str, key_index: int, key_count: int):
+    """Transcribe one chunk with its assigned key; one in-flight request per key."""
+    with audio_path.open("rb") as audio:
+        response = httpx.post(
+            GROQ_URL,
+            headers={"Authorization": f"Bearer {key}"},
+            data={
+                "model": GROQ_MODEL,
+                "response_format": "verbose_json",
+                "temperature": "0",
+                "timestamp_granularities[]": "segment"
+            },
+            files={"file": (audio_path.name, audio, "audio/mpeg")},
+            timeout=900
+        )
 
-    cooldowns = _get_groq_key_cooldowns(db_fn)
-    now = time.time()
-    available = [
-        (index, key) for index, key in enumerate(keys, 1)
-        if cooldowns.get(_groq_key_hash(key), 0) <= now
-    ]
-    if not available:
-        next_available = min(cooldowns.get(_groq_key_hash(key), now) for key in keys)
-        delay = max(1, int(next_available - now))
-        raise RuntimeError(f"GROQ_RATE_LIMIT:{delay}")
-
-    for index, key in available:
-        with audio_path.open("rb") as audio:
-            response = httpx.post(
-                GROQ_URL,
-                headers={"Authorization": f"Bearer {key}"},
-                data={
-                    "model": GROQ_MODEL,
-                    "response_format": "verbose_json",
-                    "temperature": "0",
-                    "timestamp_granularities[]": "segment"
-                },
-                files={"file": (audio_path.name, audio, "audio/mpeg")},
-                timeout=900
-            )
-
-        if response.status_code == 429:
-            _cooldown_groq_key(key, db_fn)
-            logger.warning(
-                "Groq key %s/%s reached a rate limit; switching to the next key (cooldown: 110 minutes)",
-                index, len(keys)
-            )
-            continue
-        if response.status_code >= 400:
-            raise RuntimeError(f"Groq API {response.status_code}: {response.text[:1500]}")
-        logger.info("Groq transcription request succeeded with key %s/%s", index, len(keys))
-        return response.json()
-
-    cooldowns = _get_groq_key_cooldowns(db_fn)
-    next_available = min(cooldowns.get(_groq_key_hash(key), time.time()) for key in keys)
-    delay = max(1, int(next_available - time.time()))
-    raise RuntimeError(f"GROQ_RATE_LIMIT:{delay}")
+    if response.status_code == 429:
+        _cooldown_groq_key(key, db_fn)
+        logger.warning(
+            "Groq key %s/%s reached a rate limit; its chunk will be retried after cooldown (%s minutes)",
+            key_index, key_count, GROQ_KEY_COOLDOWN_SECONDS // 60
+        )
+        raise RuntimeError("GROQ_KEY_RATE_LIMIT")
+    if response.status_code >= 400:
+        raise RuntimeError(f"Groq API {response.status_code}: {response.text[:1500]}")
+    logger.info("Groq transcription request succeeded with key %s/%s", key_index, key_count)
+    return response.json()
 
 
-def transcribe_pending_chunks(job_id, folder: Path, db_fn, download_fn):
-    while True:
-        with db_fn() as conn:
-            row = conn.execute(
-                """SELECT id, chunk_index, start_seconds, end_seconds, storage_uri, status
-                   FROM twitch_highlights.transcription_chunks
-                   WHERE job_id = %s AND status <> 'completed'
-                   ORDER BY chunk_index LIMIT 1""",
-                (job_id,)
-            ).fetchone()
-        if not row:
-            break
-
-        chunk_id, chunk_index, start_seconds, end_seconds, storage_uri, status = row
-        audio_seconds = max(1, int(end_seconds - start_seconds))
-        reserved, resume_at = _reserve_audio(job_id, chunk_id, audio_seconds, db_fn)
-        if not reserved:
-            logger.info("Job %s is waiting for Groq quota until %s", job_id, resume_at)
-            return None
-
-        audio_path = folder / f"resume_chunk_{chunk_index:04d}.mp3"
-        download_fn(storage_uri, audio_path)
-        try:
-            result = _call_groq(audio_path, db_fn)
-        except RuntimeError as exc:
-            message = str(exc)
-            if message.startswith("GROQ_RATE_LIMIT:"):
-                delay = int(message.split(":", 1)[1])
-                resume_at = time.time() + delay
-                with db_fn() as conn:
-                    conn.execute(
-                        "UPDATE twitch_highlights.transcription_chunks SET status = 'pending' WHERE id = %s",
-                        (chunk_id,)
-                    )
-                    conn.execute(
-                        """UPDATE twitch_highlights.jobs SET status = 'waiting_transcription',
-                             transcription_next_at = to_timestamp(%s), updated_at = now() WHERE id = %s""",
-                        (resume_at, job_id)
-                    )
-                return None
-            raise
-        finally:
-            audio_path.unlink(missing_ok=True)
-
+def _transcribe_groq_chunk(row, key, key_index, key_count, folder, db_fn, download_fn):
+    chunk_id, chunk_index, start_seconds, end_seconds, storage_uri, _status = row
+    audio_path = folder / f"resume_chunk_{chunk_index:04d}.mp3"
+    download_fn(storage_uri, audio_path)
+    try:
+        result = _call_groq(audio_path, db_fn, key, key_index, key_count)
         local_segments = result.get("segments") or []
         segments = []
         for segment in local_segments:
@@ -351,7 +294,115 @@ def transcribe_pending_chunks(job_id, folder: Path, db_fn, download_fn):
                    WHERE id = %s""",
                 (json.dumps(segments, ensure_ascii=False), chunk_id)
             )
-        time.sleep(3.1)
+        return chunk_index, True
+    except RuntimeError as exc:
+        if str(exc) == "GROQ_KEY_RATE_LIMIT":
+            with db_fn() as conn:
+                conn.execute(
+                    "UPDATE twitch_highlights.transcription_chunks SET status = 'pending' WHERE id = %s",
+                    (chunk_id,)
+                )
+            return chunk_index, False
+        raise
+    finally:
+        audio_path.unlink(missing_ok=True)
+
+
+def transcribe_pending_chunks(job_id, folder: Path, db_fn, download_fn):
+    keys = _configured_groq_keys()
+    if not keys:
+        raise RuntimeError("Ключи Groq не настроены в Railway (GROQ_API_KEY, GROQ_API_KEY_2 и далее)")
+
+    while True:
+        with db_fn() as conn:
+            rows = conn.execute(
+                """SELECT id, chunk_index, start_seconds, end_seconds, storage_uri, status
+                   FROM twitch_highlights.transcription_chunks
+                   WHERE job_id = %s AND status <> 'completed'
+                   ORDER BY chunk_index LIMIT %s""",
+                (job_id, len(keys))
+            ).fetchall()
+        if not rows:
+            break
+
+        cooldowns = _get_groq_key_cooldowns(db_fn)
+        now = time.time()
+        available = [
+            (index, key) for index, key in enumerate(keys, 1)
+            if cooldowns.get(_groq_key_hash(key), 0) <= now
+        ]
+        if not available:
+            next_available = min(
+                cooldowns.get(_groq_key_hash(key), now) for key in keys
+            )
+            resume_at = max(now + 1, next_available)
+            with db_fn() as conn:
+                conn.execute(
+                    """UPDATE twitch_highlights.jobs
+                       SET status = 'waiting_transcription',
+                           transcription_next_at = to_timestamp(%s),
+                           updated_at = now()
+                       WHERE id = %s""",
+                    (resume_at, job_id)
+                )
+            logger.info(
+                "All %s Groq keys are cooling down; job %s will resume at %s",
+                len(keys), job_id, resume_at
+            )
+            return None
+
+        batch = []
+        for row, (key_index, key) in zip(rows, available):
+            chunk_id, chunk_index, start_seconds, end_seconds, _uri, _status = row
+            audio_seconds = max(1, int(end_seconds - start_seconds))
+            reserved, resume_at = _reserve_audio(job_id, chunk_id, audio_seconds, db_fn)
+            if not reserved:
+                logger.info("Job %s is waiting for Groq audio quota until %s", job_id, resume_at)
+                break
+            batch.append((row, key, key_index))
+
+        if not batch:
+            return None
+
+        logger.info(
+            "Groq batch starting: %s audio chunk(s) in parallel across %s available API key(s); %s chunk(s) remain queued",
+            len(batch), len(available), max(0, len(rows) - len(batch))
+        )
+        completed_in_batch = 0
+        rate_limited_in_batch = 0
+        with ThreadPoolExecutor(
+            max_workers=len(batch), thread_name_prefix="groq-key"
+        ) as executor:
+            futures = {
+                executor.submit(
+                    _transcribe_groq_chunk,
+                    row, key, key_index, len(keys), folder, db_fn, download_fn
+                ): row[1]
+                for row, key, key_index in batch
+            }
+            errors = []
+            for future in as_completed(futures):
+                chunk_index = futures[future]
+                try:
+                    _chunk_index, succeeded = future.result()
+                    if succeeded:
+                        completed_in_batch += 1
+                    else:
+                        rate_limited_in_batch += 1
+                except Exception as exc:
+                    errors.append((chunk_index, exc))
+            if errors:
+                chunk_index, exc = errors[0]
+                raise RuntimeError(
+                    f"Ошибка распознавания Groq в аудиофрагменте {chunk_index}: {exc}"
+                ) from exc
+
+        logger.info(
+            "Groq batch finished: %s completed, %s rate-limited and queued for retry",
+            completed_in_batch, rate_limited_in_batch
+        )
+        # The next loop immediately uses any keys that remain available.
+        # If every key was rate-limited, the cooldown check schedules a safe resume.
 
     with db_fn() as conn:
         rows = conn.execute(
