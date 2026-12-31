@@ -281,3 +281,39 @@ body[data-theme="light"] .service-notice p{color:#806c51}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 }
+
+/* Light theme: calm turquoise palette. Dark theme keeps its violet identity. */
+body[data-theme="light"]{
+  --bg:#effafa;--bg-glow:#d8f4f1;--surface:#fff;--surface-2:#f5fcfb;
+  --surface-soft:#ffffffb8;--line:#0b55501a;--line-strong:#0b555033;
+  --text:#153b3a;--muted:#607d7a;--subtle:#8aa5a1;
+  --accent:#159b91;--accent-strong:#087f77;--accent-ink:#fff;
+  background:radial-gradient(ellipse at 50% -18%,#c9eeea 0%,transparent 47%),var(--bg);color:var(--text)
+}
+body[data-theme="light"] .tabs button.active{background:#159b9118;color:#087f77;box-shadow:inset 0 0 0 1px #159b9138}
+body[data-theme="light"] .theme-toggle,body[data-theme="light"] .account-button{color:#087f77}
+body[data-theme="light"] .account-button:hover{border-color:#159b9188;background:#159b9115}
+body[data-theme="light"] .theme-toggle:hover{background:#159b9118;border-color:#159b9188}
+body[data-theme="light"] .urlbox:focus-within{border-color:#159b9199;box-shadow:0 0 0 4px #159b9115}
+body[data-theme="light"] .twitch{color:#087f77}
+body[data-theme="light"] .upload-button{background:#159b9110;border-color:#159b914d;color:#087f77}
+body[data-theme="light"] .upload-button:hover{background:#159b9120;border-color:#159b9199}
+body[data-theme="light"] .submit{background:#159b91;color:#fff}
+body[data-theme="light"] .submit:hover{background:#087f77;box-shadow:0 12px 30px #159b912b}
+body[data-theme="light"] .notice.processing{border-color:#159b9144;background:#159b9110;color:#087f77}
+body[data-theme="light"] .job-card:hover{background:#159b9108;border-color:#159b9155}
+body[data-theme="light"] .status-pill{background:#159b9112;color:#087f77}
+body[data-theme="light"] .counter-row strong{color:#087f77}
+body[data-theme="light"] .segment-name-input:focus,body[data-theme="light"] .segment-number-input:focus,body[data-theme="light"] .redeem-form input:focus{border-color:#159b9199;box-shadow:0 0 0 3px #159b9115}
+body[data-theme="light"] .segment-name-options code,body[data-theme="light"] .segment-name-options p strong{color:#087f77}
+body[data-theme="light"] .segment-spec{border-left-color:#159b91;background:#159b910c}
+body[data-theme="light"] .segment-spec strong{color:#087f77}
+body[data-theme="light"] .segment-dropdown>summary,body[data-theme="light"] .segment-dropdown>summary:after{color:#087f77}
+body[data-theme="light"] .download-link{background:#159b9110;border-color:#159b914d;color:#087f77}
+body[data-theme="light"] .download-link:hover{background:#159b9120;border-color:#159b9199}
+body[data-theme="light"] .credit-grid>div{background:#159b910c;border-color:#159b9138}
+body[data-theme="light"] .credit-grid strong,body[data-theme="light"] .modal-eyebrow{color:#087f77}
+body[data-theme="light"] .package-buy{background:#159b9110;border-color:#159b914d;color:#087f77}
+body[data-theme="light"] .package-buy:hover{background:#159b9120}
+body[data-theme="light"] .footer-support a{color:#087f77}
+body[data-theme="light"] .hero h1 em{color:#087f77}
