@@ -35,7 +35,28 @@ button,input,select{font:inherit}button{cursor:pointer}button:disabled{cursor:no
 .account-button:hover,.btn:hover{transform:translateY(-1px);border-color:var(--accent);background:var(--soft)}
 .account-button.login{background:var(--accent);border-color:var(--accent);color:white}
 .hero{min-height:365px;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;padding:56px 7.5% 48px;border-bottom:1px solid var(--line);position:relative;overflow:hidden}
-.hero:after{content:"";position:absolute;right:9%;top:50%;width:260px;height:260px;border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));border-radius:50%;transform:translateY(-50%);box-shadow:0 0 0 34px color-mix(in srgb,var(--accent) 3%,transparent),0 0 0 68px color-mix(in srgb,var(--accent) 2%,transparent);pointer-events:none}
+.hero-visual{position:absolute;right:5.5%;top:50%;width:360px;height:270px;transform:translateY(-48%);pointer-events:none;z-index:0}
+.visual-orbit{position:absolute;inset:12px 25px;border:1px solid color-mix(in srgb,var(--accent) 22%,var(--line));border-radius:28px;transform:rotate(-8deg);background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 7%,transparent),transparent 65%)}
+.visual-card{position:absolute;border:1px solid var(--line-strong);border-radius:15px;background:color-mix(in srgb,var(--surface) 94%,transparent);box-shadow:0 22px 55px color-mix(in srgb,var(--ink) 12%,transparent);backdrop-filter:blur(12px)}
+.visual-back{width:205px;height:145px;right:2px;top:15px;padding:17px;transform:rotate(8deg);opacity:.8}
+.visual-tag{font:8px "DM Mono",monospace;letter-spacing:.13em;color:var(--accent)}
+.visual-bars{height:65px;display:flex;align-items:center;gap:5px;margin-top:16px}
+.visual-bars i{flex:1;border-radius:4px;background:color-mix(in srgb,var(--accent) 25%,var(--line));height:var(--h,35%)}
+.visual-bars i:nth-child(3n){height:85%}.visual-bars i:nth-child(3n + 1){height:55%}.visual-bars i:nth-child(4n){height:70%}
+.visual-main{width:258px;left:2px;top:42px;padding:12px;transform:rotate(-4deg)}
+.visual-top,.visual-bottom{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.visual-top span,.visual-bottom>span{font:7px "DM Mono",monospace;letter-spacing:.1em;color:var(--muted)}
+.visual-top span i{display:inline-block;width:6px;height:6px;margin-right:5px;border-radius:50%;background:var(--success);box-shadow:0 0 0 3px color-mix(in srgb,var(--success) 15%,transparent)}
+.visual-top b{font:9px "DM Mono",monospace;color:var(--accent)}
+.visual-screen{height:112px;position:relative;display:grid;place-items:center;overflow:hidden;margin:10px 0;border-radius:9px;background:radial-gradient(ellipse at 68% 32%,color-mix(in srgb,var(--accent) 42%,transparent),transparent 36%),linear-gradient(135deg,var(--surface-2),var(--soft) 55%,color-mix(in srgb,var(--accent) 22%,var(--surface-2))}
+.visual-screen:before,.visual-screen:after{content:"";position:absolute;width:150px;height:70px;border:1px solid color-mix(in srgb,var(--accent) 25%,transparent);border-radius:50%;transform:rotate(-25deg)}
+.visual-screen:after{width:200px;height:100px;transform:rotate(28deg)}
+.visual-play{position:relative;z-index:1;width:32px;height:32px;display:grid;place-items:center;padding-left:2px;border:1px solid color-mix(in srgb,var(--accent) 50%,transparent);border-radius:50%;background:color-mix(in srgb,var(--surface) 75%,transparent);color:var(--accent);font-size:11px}
+.visual-timeline{width:110px;height:5px;display:flex;gap:3px}
+.visual-timeline i{flex:1;border-radius:4px;background:var(--line-strong)}
+.visual-timeline i:nth-child(4),.visual-timeline i:nth-child(5),.visual-timeline i:nth-child(6){background:var(--accent)}
+.visual-chip{position:absolute;right:0;bottom:15px;padding:10px 13px;border:1px solid color-mix(in srgb,var(--accent) 30%,var(--line));border-radius:10px;background:var(--surface);box-shadow:0 12px 30px color-mix(in srgb,var(--ink) 10%,transparent);color:var(--accent);font:8px "DM Mono",monospace;letter-spacing:.08em;transform:rotate(4deg)}
+.visual-chip span{margin-right:5px;font-size:12px}
 .eyebrow{display:inline-flex;align-items:center;gap:9px;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--muted);font:9px "DM Mono",monospace;letter-spacing:.12em;text-transform:uppercase}
 .eyebrow>span:first-child{width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 4px var(--soft)}
 .eyebrow .line{width:26px;height:1px;background:var(--line)}
@@ -190,7 +211,7 @@ button,input,select{font:inherit}button{cursor:pointer}button:disabled{cursor:no
  .tabs button{flex:1}
  .account-area{margin-left:auto}
  .hero{padding-left:4%;padding-right:4%}
- .hero:after{right:0;width:210px;height:210px}
+ .hero-visual{right:0;transform:translateY(-45%) scale(.82);transform-origin:right center}
 }
 @media(max-width:680px){
  .shell{width:calc(100% - 32px)}
@@ -204,7 +225,7 @@ button,input,select{font:inherit}button{cursor:pointer}button:disabled{cursor:no
  .account-area{margin-left:0}
  .account-profile{max-width:135px}
  .hero{min-height:310px;padding:42px 0 35px}
- .hero:after{right:-85px;width:170px;height:170px;opacity:.6}
+ .hero-visual{right:-95px;top:54%;transform:translateY(-50%) scale(.62);transform-origin:right center;opacity:.38}
  .hero h1{font-size:clamp(39px,11vw,59px)}
  .lead{font-size:12px}
  .stats{gap:19px}
