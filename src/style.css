@@ -48,7 +48,7 @@ button,input,select{font:inherit}button{cursor:pointer}button:disabled{cursor:no
 .visual-top span,.visual-bottom>span{font:7px "DM Mono",monospace;letter-spacing:.1em;color:var(--muted)}
 .visual-top span i{display:inline-block;width:6px;height:6px;margin-right:5px;border-radius:50%;background:var(--success);box-shadow:0 0 0 3px color-mix(in srgb,var(--success) 15%,transparent)}
 .visual-top b{font:9px "DM Mono",monospace;color:var(--accent)}
-.visual-screen{height:112px;position:relative;display:grid;place-items:center;overflow:hidden;margin:10px 0;border-radius:9px;background:radial-gradient(ellipse at 68% 32%,color-mix(in srgb,var(--accent) 42%,transparent),transparent 36%),linear-gradient(135deg,var(--surface-2),var(--soft) 55%,color-mix(in srgb,var(--accent) 22%,var(--surface-2))}
+.visual-screen{height:112px;position:relative;display:grid;place-items:center;overflow:hidden;margin:10px 0;border-radius:9px;background:radial-gradient(ellipse at 68% 32%,color-mix(in srgb,var(--accent) 42%,transparent),transparent 36%),linear-gradient(135deg,var(--surface-2),var(--soft) 55%,color-mix(in srgb,var(--accent) 22%,var(--surface-2)))}
 .visual-screen:before,.visual-screen:after{content:"";position:absolute;width:150px;height:70px;border:1px solid color-mix(in srgb,var(--accent) 25%,transparent);border-radius:50%;transform:rotate(-25deg)}
 .visual-screen:after{width:200px;height:100px;transform:rotate(28deg)}
 .visual-play{position:relative;z-index:1;width:32px;height:32px;display:grid;place-items:center;padding-left:2px;border:1px solid color-mix(in srgb,var(--accent) 50%,transparent);border-radius:50%;background:color-mix(in srgb,var(--surface) 75%,transparent);color:var(--accent);font-size:11px}
