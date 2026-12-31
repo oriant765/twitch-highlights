@@ -57,7 +57,7 @@ function App() {
   useEffect(() => {
     document.body.dataset.theme = theme;
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = theme === 'light' ? '#f5fbfa' : '#090b12';
+    if (meta) meta.content = theme === 'light' ? '#f4f2fb' : '#0b0b12';
     try { localStorage.setItem('oriant-twitch-theme', theme); } catch {}
   }, [theme]);
 
@@ -361,11 +361,11 @@ function App() {
   const formatDate = value => value ? new Date(value).toLocaleString('ru-RU') : '';
 
   return <main className="shell">
-    <nav className="nav"><a className="brand" href="#"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /> ORIANT <span className="muted">/ Twitch Highlights</span></a><div className="nav-actions"><button type="button" className="theme-toggle" onClick={() => setTheme(current => current === 'dark' ? 'light' : 'dark')} aria-label={theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'} title={theme === 'dark' ? 'Светлая тема' : 'Тёмная тема'}>{theme === 'dark' ? '☼' : '☾'}</button><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>01 Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>02 Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>03 Мои проекты</button></div><div className="account-area">{account ? <><button type="button" className="account-profile account-profile-trigger" onClick={()=>{setAccountNotice("");setAccountModalOpen(true);loadCreditBalance();}} aria-label="Открыть баланс и активацию токена">{account.avatar_url && <img src={account.avatar_url} alt="" referrerPolicy="no-referrer" />}<span>{account.name || account.github_login}</span></button><button className="account-button" onClick={signOut}>ВЫЙТИ</button></> : <a className="account-button login" href="/api/auth/github/start">{authLoading ? '...' : 'ВОЙТИ ЧЕРЕЗ GITHUB'}</a>}</div></div></nav>
+    <nav className="nav"><a className="brand" href="#"><img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" /> ORIANT <span className="muted">/ Twitch Highlights</span></a><div className="nav-actions"><button type="button" className="theme-toggle" onClick={() => setTheme(current => current === 'dark' ? 'light' : 'dark')} aria-label={theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'} title={theme === 'dark' ? 'Светлая тема' : 'Тёмная тема'}>{theme === 'dark' ? '☼' : '☾'}</button><div className="tabs"><button className={activeTab==='new'?'active':''} onClick={()=>setActiveTab('new')}>Новый проект</button><button className={activeTab==='segments'?'active':''} onClick={()=>setActiveTab('segments')}>Нарезка сегментов</button><button className={activeTab==='projects'?'active':''} onClick={()=>setActiveTab('projects')}>Мои проекты</button></div><div className="account-area">{account ? <><button type="button" className="account-profile account-profile-trigger" onClick={()=>{setAccountNotice("");setAccountModalOpen(true);loadCreditBalance();}} aria-label="Открыть баланс и активацию токена">{account.avatar_url && <img src={account.avatar_url} alt="" referrerPolicy="no-referrer" />}<span>{account.name || account.github_login}</span></button><button className="account-button" onClick={signOut}>ВЫЙТИ</button></> : <a className="account-button login" href="/api/auth/github/start">{authLoading ? '...' : 'ВОЙТИ ЧЕРЕЗ GITHUB'}</a>}</div></div></nav>
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
-      <h1>Лучшие моменты.</h1>
-      <p className="lead">Монтажёр анализирует речь и кадры, чтобы находить диалоги, реакции и игровые события.</p>
+      <h1>Лучшие моменты из твоих стримов.</h1>
+      <p className="lead">Вставь ссылку на Twitch VOD или загрузи MP4. ИИ найдёт яркие моменты и соберёт готовое видео.</p>
       <div className="stats"><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
     </section>
     <div className="service-notice" role="status" aria-live="polite">
