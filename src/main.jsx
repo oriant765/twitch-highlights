@@ -57,7 +57,7 @@ function App() {
   useEffect(() => {
     document.body.dataset.theme = theme;
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = theme === 'light' ? '#f4f2fb' : '#0b0b12';
+    if (meta) meta.content = theme === 'light' ? '#f2f8f6' : '#101012';
     try { localStorage.setItem('oriant-twitch-theme', theme); } catch {}
   }, [theme]);
 
