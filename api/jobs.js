@@ -34,14 +34,17 @@ export default async function handler(req, res) {
     if (typeof vod_url === 'string' && !validSource) {
       try {
         const parsed = new URL(vod_url);
-        const hostOk = /^[a-z0-9][a-z0-9-]*\.s3\.hf\.co$/.test(parsed.hostname);
-        const required = ['X-Amz-Algorithm','X-Amz-Credential','X-Amz-Date','X-Amz-Expires','X-Amz-Signature'];
-        validSource = parsed.protocol === 'https:' && hostOk && parsed.pathname.toLowerCase().endsWith('.mp4')
-          && required.every(key => parsed.searchParams.has(key))
-          && parsed.searchParams.get('X-Amz-Algorithm') === 'AWS4-HMAC-SHA256';
+        const token = parsed.searchParams.get('token') || '';
+        const fileId = parsed.searchParams.get('id') || '';
+        validSource = parsed.protocol === 'https:'
+          && parsed.hostname === 'oriant-photos.vercel.app'
+          && parsed.pathname === '/api/public-download'
+          && [...parsed.searchParams.keys()].sort().join(',') === 'id,token'
+          && /^[0-9a-f]{48}$/i.test(token)
+          && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fileId);
       } catch { validSource = false; }
     }
-    if (!validSource) return res.status(400).json({ error: 'Вставь ссылку на Twitch VOD или подписанную прямую HF S3-ссылку на MP4.' });
+    if (!validSource) return res.status(400).json({ error: 'Вставь ссылку на Twitch VOD или публичную ссылку на VOD из Oriant Photos.' });
     if (!['1080p','720p','480p'].includes(quality)) return res.status(400).json({ error: 'Неподдерживаемое качество' });
     try {
       const upstream = await fetch(new URL('/jobs', worker), {
