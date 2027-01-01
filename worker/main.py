@@ -722,12 +722,34 @@ def is_hf_s3_video_url(url: str) -> bool:
     return required.issubset(query) and query.get("X-Amz-Algorithm", [""])[0] == "AWS4-HMAC-SHA256"
 
 
+def is_photos_public_download_url(url: str) -> bool:
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    token = query.get("token", [""])[0]
+    file_id = query.get("id", [""])[0]
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname == "oriant-photos.vercel.app"
+        and parsed.port in (None, 443)
+        and not parsed.username and not parsed.password
+        and parsed.path == "/api/public-download"
+        and set(query) == {"token", "id"}
+        and len(token) == 48 and re.fullmatch(r"[0-9a-f]{48}", token) is not None
+        and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", file_id, re.I) is not None
+    )
+
+
+def is_external_mp4_source(url: str) -> bool:
+    return is_hf_s3_video_url(url) or is_photos_public_download_url(url)
+
+
 def safe_display_source_url(url: str) -> str:
     parsed = urlparse(url)
+    if is_photos_public_download_url(url):
+        return "https://oriant-photos.vercel.app/api/public-download"
     if is_hf_s3_video_url(url):
         return parsed._replace(query="", fragment="").geturl()
     return url
-
 
 def twitch_video_id(url: str) -> str:
     host = (urlparse(url).hostname or "").lower()
@@ -814,6 +836,8 @@ def download_from_hf(remote_uri: str, local_path: Path):
 
 
 def get_streamer_name(url: str):
+    if is_photos_public_download_url(url):
+        return "Oriant Photos"
     if is_hf_s3_video_url(url):
         return "Hugging Face"
     """Resolve the Twitch channel display name from public VOD metadata."""
@@ -828,6 +852,8 @@ def get_streamer_name(url: str):
 
 def get_vod_title(url: str):
     """Resolve the actual Twitch VOD title, not the channel name."""
+    if is_photos_public_download_url(url):
+        return "Oriant Photos video"
     if is_hf_s3_video_url(url):
         return Path(urlparse(url).path).name
     try:
@@ -841,6 +867,36 @@ def get_vod_title(url: str):
 
 
 def download_vod(url: str, folder: Path) -> Path:
+    if is_photos_public_download_url(url):
+        source = folder / "source.mp4"
+        total = 0
+        try:
+            with httpx.stream("GET", url, follow_redirects=False, timeout=httpx.Timeout(60.0, connect=20.0)) as response:
+                if response.status_code in (301, 302, 303, 307, 308):
+                    raise RuntimeError("Oriant Photos returned a redirect; the public download link cannot be used.")
+                if response.status_code in (401, 403, 404):
+                    raise RuntimeError("The Oriant Photos link is invalid, expired, or the file is no longer public.")
+                response.raise_for_status()
+                content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+                if content_type not in {"video/mp4", "application/octet-stream", "binary/octet-stream"}:
+                    raise RuntimeError(f"Oriant Photos did not return an MP4 file (content type: {content_type or 'unknown'}).")
+                with source.open("wb") as target:
+                    for chunk in response.iter_bytes(chunk_size=8 * 1024 * 1024):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MAX_DOWNLOAD_GB * 1024**3:
+                            raise RuntimeError(f"Video exceeds the configured {MAX_DOWNLOAD_GB:g} GB processing limit.")
+                        target.write(chunk)
+            with source.open("rb") as downloaded:
+                header = downloaded.read(12)
+            if len(header) < 12 or header[4:8] != b"ftyp":
+                raise RuntimeError("The Oriant Photos download is not a valid MP4 file.")
+            return source
+        except Exception:
+            source.unlink(missing_ok=True)
+            raise
+
     if is_hf_s3_video_url(url):
         source = folder / "source.mp4"
         total = 0
@@ -1704,8 +1760,8 @@ def create_job(payload: JobRequest, background: BackgroundTasks,
     require_secret(x_worker_secret)
     owner_hash = client_hash(x_client_key)
     source_url = str(payload.vod_url)
-    if is_hf_s3_video_url(source_url):
-        video_id = "hf-" + uuid.uuid4().hex
+    if is_external_mp4_source(source_url):
+        video_id = ("photos-" if is_photos_public_download_url(source_url) else "hf-") + uuid.uuid4().hex
     else:
         video_id = twitch_video_id(source_url)
     if payload.quality not in QUALITY_HEIGHTS:
