@@ -210,8 +210,21 @@ function App() {
   async function submit(e) {
     e.preventDefault();
     setMessage('');
-    if (!/^https?:\/\/(www\.)?twitch\.tv\/(videos\/\d+|[a-zA-Z0-9_]+\/video\/\d+)/.test(url.trim())) {
-      setStatus('error'); setMessage('Вставь корректную ссылку на Twitch VOD.'); return;
+    const sourceUrl = url.trim();
+    const twitchSource = /^https?:\\/\\/(www\\.)?twitch\\.tv\\/(videos\\/\\d+|[a-zA-Z0-9_]+\\/video\\/\\d+)/.test(sourceUrl);
+    let hfSource = false;
+    if (!twitchSource) {
+      try {
+        const parsed = new URL(sourceUrl);
+        const required = ['X-Amz-Algorithm','X-Amz-Credential','X-Amz-Date','X-Amz-Expires','X-Amz-Signature'];
+        hfSource = parsed.protocol === 'https:' && /^[a-z0-9][a-z0-9-]*\\.s3\\.hf\\.co$/.test(parsed.hostname)
+          && parsed.pathname.toLowerCase().endsWith('.mp4')
+          && required.every(key => parsed.searchParams.has(key))
+          && parsed.searchParams.get('X-Amz-Algorithm') === 'AWS4-HMAC-SHA256';
+      } catch { hfSource = false; }
+    }
+    if (!twitchSource && !hfSource) {
+      setStatus('error'); setMessage('Вставь ссылку на Twitch VOD или подписанную HF S3-ссылку на MP4.'); return;
     }
     setStatus('loading');
     try {
@@ -365,7 +378,7 @@ function App() {
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты из <em>твоих стримов.</em></h1>
-      <p className="lead">Вставь ссылку на Twitch VOD или загрузи MP4. ИИ найдёт яркие моменты и соберёт готовое видео.</p>
+      <p className="lead">Вставь ссылку на Twitch VOD, прямую HF S3-ссылку на MP4 или загрузи файл. ИИ найдёт яркие моменты и соберёт готовое видео.</p>
       <div className="stats"><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
       <div className="hero-visual" aria-hidden="true">
         <div className="visual-orbit"></div>
@@ -382,8 +395,8 @@ function App() {
     <section className="panel">
       <div className="panel-head"><div><span className="step">01</span><h2>Новый проект</h2></div><span className="private">● PRIVATE PROCESSING</span></div>
       <form onSubmit={submit}>
-        <label htmlFor="vod">ССЫЛКА НА TWITCH VOD</label>
-        <div className="urlbox"><span className="twitch">▣</span><input id="vod" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://www.twitch.tv/videos/..." required/><span className="paste">VOD URL</span></div>
+        <label htmlFor="vod">ССЫЛКА НА TWITCH VOD ИЛИ HF MP4</label>
+        <div className="urlbox"><span className="twitch">▣</span><input id="vod" value={url} onChange={e=>setUrl(e.target.value)} placeholder="Twitch VOD или подписанная HF S3-ссылка на .mp4" required/><span className="paste">VIDEO URL</span></div>
         <div className="upload-alternative">
           <span>ИЛИ</span>
           <input ref={fileInputRef} className="file-input" type="file" accept=".mp4,video/mp4" onChange={e=>uploadMp4(e.target.files?.[0])}/>
