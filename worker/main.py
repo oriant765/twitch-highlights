@@ -828,13 +828,58 @@ def upload_to_hf(local_path: Path, remote_uri: str):
     run(["hf", "buckets", "cp", str(local_path), remote_uri], env=env)
 
 def download_from_hf(remote_uri: str, local_path: Path):
+    """Stream bucket downloads straight into the destination, avoiding hf-cli reconstruction copies."""
     if not HF_TOKEN:
         raise RuntimeError("HF_TOKEN is not configured")
+    local_path.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["HF_TOKEN"] = HF_TOKEN
-    run(["hf", "buckets", "cp", remote_uri, str(local_path)], env=env)
-    if not local_path.exists() or local_path.stat().st_size == 0:
-        raise RuntimeError("Не удалось скачать файл из Hugging Face Bucket")
+    # Keep a safety margin for FFmpeg, transcript chunks and OS/runtime overhead.
+    min_free_bytes = int(float(os.getenv("DOWNLOAD_MIN_FREE_GB", "1.0")) * 1024**3)
+    proc = None
+    try:
+        if shutil.disk_usage(local_path.parent).free < min_free_bytes:
+            raise RuntimeError(
+                "Недостаточно свободного места на диске воркера перед скачиванием. "
+                "Освободи место или увеличь диск Railway; исходник в хранилище сохранён."
+            )
+        # Hugging Face supports '-' as stdout. Streaming it ourselves prevents the CLI
+        # from reconstructing a second full-size local copy before writing the target.
+        with tempfile.TemporaryFile() as stderr_file, local_path.open("wb") as target:
+            proc = subprocess.Popen(
+                ["hf", "buckets", "cp", remote_uri, "-"],
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                env=env
+            )
+            while True:
+                chunk = proc.stdout.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                if shutil.disk_usage(local_path.parent).free < min_free_bytes + len(chunk):
+                    raise RuntimeError(
+                        "Скачивание остановлено до заполнения диска: недостаточно свободного места "
+                        "для полного исходника. Исходник в Hugging Face сохранён; увеличь диск Railway."
+                    )
+                target.write(chunk)
+            proc.stdout.close()
+            return_code = proc.wait()
+            stderr_file.seek(0)
+            error_text = stderr_file.read().decode("utf-8", "replace")
+            if return_code:
+                raise RuntimeError((error_text or f"hf buckets cp завершился с кодом {return_code}")[-4000:])
+        if not local_path.exists() or local_path.stat().st_size == 0:
+            raise RuntimeError("Не удалось скачать файл из Hugging Face Bucket")
+    except Exception:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        local_path.unlink(missing_ok=True)
+        raise
 
 
 def get_streamer_name(url: str):
