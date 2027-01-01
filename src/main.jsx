@@ -390,10 +390,6 @@ function App() {
         <div className="visual-chip"><span>✦</span> AI SELECTED</div>
       </div>
     </section>
-    <div className="service-notice" role="status" aria-live="polite">
-      <span className="service-notice-icon" aria-hidden="true">!</span>
-      <div><strong>Временные неполадки на серверах</strong><p>Некоторые функции сайта могут работать нестабильно или быть временно недоступны. Мы уже занимаемся устранением проблемы. Спасибо за понимание.</p></div>
-    </div>
     {activeTab === 'new' && (
     <section className="panel">
       <div className="panel-head"><div><span className="step">01</span><h2>Новый проект</h2></div><span className="private">● PRIVATE PROCESSING</span></div>
