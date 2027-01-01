@@ -211,13 +211,13 @@ function App() {
     e.preventDefault();
     setMessage('');
     const sourceUrl = url.trim();
-    const twitchSource = /^https?:\\/\\/(www\\.)?twitch\\.tv\\/(videos\\/\\d+|[a-zA-Z0-9_]+\\/video\\/\\d+)/.test(sourceUrl);
+    const twitchSource = /^https?:\/\/(www\.)?twitch\.tv\/(videos\/\d+|[a-zA-Z0-9_]+\/video\/\d+)/.test(sourceUrl);
     let hfSource = false;
     if (!twitchSource) {
       try {
         const parsed = new URL(sourceUrl);
         const required = ['X-Amz-Algorithm','X-Amz-Credential','X-Amz-Date','X-Amz-Expires','X-Amz-Signature'];
-        hfSource = parsed.protocol === 'https:' && /^[a-z0-9][a-z0-9-]*\\.s3\\.hf\\.co$/.test(parsed.hostname)
+        hfSource = parsed.protocol === 'https:' && /^[a-z0-9][a-z0-9-]*\.s3\.hf\.co$/.test(parsed.hostname)
           && parsed.pathname.toLowerCase().endsWith('.mp4')
           && required.every(key => parsed.searchParams.has(key))
           && parsed.searchParams.get('X-Amz-Algorithm') === 'AWS4-HMAC-SHA256';
