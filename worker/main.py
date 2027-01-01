@@ -814,6 +814,8 @@ def download_from_hf(remote_uri: str, local_path: Path):
 
 
 def get_streamer_name(url: str):
+    if is_hf_s3_video_url(url):
+        return "Hugging Face"
     """Resolve the Twitch channel display name from public VOD metadata."""
     try:
         raw = run(["yt-dlp", "--no-playlist", "--no-warnings", "--dump-single-json", "--skip-download", url])
@@ -826,6 +828,8 @@ def get_streamer_name(url: str):
 
 def get_vod_title(url: str):
     """Resolve the actual Twitch VOD title, not the channel name."""
+    if is_hf_s3_video_url(url):
+        return Path(urlparse(url).path).name
     try:
         raw = run(["yt-dlp", "--no-playlist", "--no-warnings", "--dump-single-json", "--skip-download", url])
         info = json.loads(raw)
@@ -1699,7 +1703,11 @@ def create_job(payload: JobRequest, background: BackgroundTasks,
                x_client_key: str = Header(default="")):
     require_secret(x_worker_secret)
     owner_hash = client_hash(x_client_key)
-    video_id = twitch_video_id(str(payload.vod_url))
+    source_url = str(payload.vod_url)
+    if is_hf_s3_video_url(source_url):
+        video_id = "hf-" + uuid.uuid4().hex
+    else:
+        video_id = twitch_video_id(source_url)
     if payload.quality not in QUALITY_HEIGHTS:
         raise HTTPException(status_code=400, detail="quality must be 1080p, 720p or 480p")
     if not DATABASE_URL or not HF_TOKEN:
@@ -2051,7 +2059,7 @@ def list_jobs(x_worker_secret: str = Header(default=""), x_client_key: str = Hea
                 refreshed_rows.append(row)
             rows = refreshed_rows
         return {"jobs": [{
-            "id": str(row[0]), "vod_url": row[1], "status": row[2],
+            "id": str(row[0]), "vod_url": safe_display_source_url(row[1]), "status": row[2],
             "target_percent": row[3], "quality": row[4],
             "source_duration_seconds": row[5], "output_duration_seconds": row[6],
             "output_storage_uri": row[7], "error": row[8],
@@ -2091,7 +2099,7 @@ def get_job(job_id: str, x_worker_secret: str = Header(default=""), x_client_key
                 (job_id,)
             ).fetchall()
         return {
-            "id": str(job[0]), "vod_url": job[1], "status": job[2],
+            "id": str(job[0]), "vod_url": safe_display_source_url(job[1]), "status": job[2],
             "target_percent": job[3], "quality": job[4],
             "source_duration_seconds": job[5], "output_duration_seconds": job[6],
             "output_storage_uri": job[7], "error": job[8],
