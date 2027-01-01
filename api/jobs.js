@@ -29,8 +29,19 @@ export default async function handler(req, res) {
   if (req.method === 'POST') {
     const { vod_url, quality } = req.body || {};
     const target = 30; // Temporary floor; the worker recalculates the final target from content (30–90%).
-    const twitchUrl = /^https?:\/\/(www\.)?twitch\.tv\/(videos\/\d+|[a-zA-Z0-9_]+\/video\/\d+)/;
-    if (typeof vod_url !== 'string' || !twitchUrl.test(vod_url)) return res.status(400).json({ error: 'Некорректная ссылка на Twitch VOD' });
+    const twitchUrl = /^https?:\\/\\/(www\\.)?twitch\\.tv\\/(videos\\/\\d+|[a-zA-Z0-9_]+\\/video\\/\\d+)/;
+    let validSource = typeof vod_url === 'string' && twitchUrl.test(vod_url);
+    if (typeof vod_url === 'string' && !validSource) {
+      try {
+        const parsed = new URL(vod_url);
+        const hostOk = /^[a-z0-9][a-z0-9-]*\\.s3\\.hf\\.co$/.test(parsed.hostname);
+        const required = ['X-Amz-Algorithm','X-Amz-Credential','X-Amz-Date','X-Amz-Expires','X-Amz-Signature'];
+        validSource = parsed.protocol === 'https:' && hostOk && parsed.pathname.toLowerCase().endsWith('.mp4')
+          && required.every(key => parsed.searchParams.has(key))
+          && parsed.searchParams.get('X-Amz-Algorithm') === 'AWS4-HMAC-SHA256';
+      } catch { validSource = false; }
+    }
+    if (!validSource) return res.status(400).json({ error: 'Вставь ссылку на Twitch VOD или подписанную прямую HF S3-ссылку на MP4.' });
     if (!['1080p','720p','480p'].includes(quality)) return res.status(400).json({ error: 'Неподдерживаемое качество' });
     try {
       const upstream = await fetch(new URL('/jobs', worker), {
