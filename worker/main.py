@@ -17,7 +17,7 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse, urlencode
+from urllib.parse import urlparse, urlencode, parse_qs
 
 import psycopg
 import httpx
@@ -707,6 +707,26 @@ def auth_logout(response: Response, oriant_session: str = Cookie(default=""), x_
             )
     response.delete_cookie(AUTH_SESSION_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
     return {"ok": True}
+
+
+def is_hf_s3_video_url(url: str) -> bool:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if (parsed.scheme != "https" or parsed.username or parsed.password
+            or parsed.port not in (None, 443)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]*\.s3\.hf\.co", host)
+            or not parsed.path.lower().endswith(".mp4")):
+        return False
+    query = parse_qs(parsed.query)
+    required = {"X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Date", "X-Amz-Expires", "X-Amz-Signature"}
+    return required.issubset(query) and query.get("X-Amz-Algorithm", [""])[0] == "AWS4-HMAC-SHA256"
+
+
+def safe_display_source_url(url: str) -> str:
+    parsed = urlparse(url)
+    if is_hf_s3_video_url(url):
+        return parsed._replace(query="", fragment="").geturl()
+    return url
 
 
 def twitch_video_id(url: str) -> str:
