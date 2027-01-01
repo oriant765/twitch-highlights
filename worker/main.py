@@ -36,6 +36,8 @@ logger = logging.getLogger("twitch-highlights-worker")
 app = FastAPI(title="Oriant Twitch Highlights Worker", version="0.2.2")
 _RECOVERY_TASKS = set()
 _RECOVERY_LOOP_TASK = None
+_GEMINI_RECOVERY_LOOP_TASK = None
+_GEMINI_RECOVERY_JOB_IDS = set()
 _SEGMENT_RECOVERY_LOOP_TASK = None
 app.add_middleware(
     CORSMiddleware,
@@ -1573,10 +1575,63 @@ async def recover_interrupted_downloads():
             logger.exception("Interrupted VOD recovery scan failed")
 
 
+async def recover_interrupted_gemini_jobs():
+    """Resume stale analysis jobs from durable source/transcript storage after a worker restart."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            with db() as conn:
+                rows = conn.execute(
+                    """SELECT id
+                       FROM twitch_highlights.jobs
+                       WHERE worker_id = %s
+                         AND status = 'analyzing'
+                         AND source_storage_uri IS NOT NULL
+                         AND updated_at < now() - interval '5 minutes'
+                       ORDER BY updated_at
+                       LIMIT 3
+                       FOR UPDATE SKIP LOCKED""",
+                    (WORKER_ID,)
+                ).fetchall()
+                claimed_ids = []
+                for row in rows:
+                    job_id = str(row[0])
+                    claimed = conn.execute(
+                        """UPDATE twitch_highlights.jobs
+                           SET updated_at = now(), error_message = NULL
+                           WHERE id = %s AND worker_id = %s AND status = 'analyzing'
+                             AND updated_at < now() - interval '5 minutes'
+                           RETURNING id""",
+                        (job_id, WORKER_ID)
+                    ).fetchone()
+                    if claimed and job_id not in _GEMINI_RECOVERY_JOB_IDS:
+                        claimed_ids.append(job_id)
+
+            for job_id in claimed_ids:
+                _GEMINI_RECOVERY_JOB_IDS.add(job_id)
+                logger.warning(
+                    "Recovering stale Gemini analysis for existing job %s; resuming from stored source and transcript",
+                    job_id
+                )
+                task = asyncio.create_task(asyncio.to_thread(resume_job, job_id))
+                _RECOVERY_TASKS.add(task)
+                task.add_done_callback(
+                    lambda completed, recovered_id=job_id: (
+                        _GEMINI_RECOVERY_JOB_IDS.discard(recovered_id),
+                        _RECOVERY_TASKS.discard(completed)
+                    )
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Interrupted Gemini analysis recovery scan failed")
+
+
 @app.on_event("startup")
 async def start_interrupted_download_recovery():
-    global _RECOVERY_LOOP_TASK, _SEGMENT_RECOVERY_LOOP_TASK
+    global _RECOVERY_LOOP_TASK, _GEMINI_RECOVERY_LOOP_TASK, _SEGMENT_RECOVERY_LOOP_TASK
     _RECOVERY_LOOP_TASK = asyncio.create_task(recover_interrupted_downloads())
+    _GEMINI_RECOVERY_LOOP_TASK = asyncio.create_task(recover_interrupted_gemini_jobs())
     _SEGMENT_RECOVERY_LOOP_TASK = asyncio.create_task(recover_interrupted_segment_jobs())
 
 
