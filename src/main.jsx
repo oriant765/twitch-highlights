@@ -212,19 +212,22 @@ function App() {
     setMessage('');
     const sourceUrl = url.trim();
     const twitchSource = /^https?:\/\/(www\.)?twitch\.tv\/(videos\/\d+|[a-zA-Z0-9_]+\/video\/\d+)/.test(sourceUrl);
-    let hfSource = false;
+    let photosSource = false;
     if (!twitchSource) {
       try {
         const parsed = new URL(sourceUrl);
-        const required = ['X-Amz-Algorithm','X-Amz-Credential','X-Amz-Date','X-Amz-Expires','X-Amz-Signature'];
-        hfSource = parsed.protocol === 'https:' && /^[a-z0-9][a-z0-9-]*\.s3\.hf\.co$/.test(parsed.hostname)
-          && parsed.pathname.toLowerCase().endsWith('.mp4')
-          && required.every(key => parsed.searchParams.has(key))
-          && parsed.searchParams.get('X-Amz-Algorithm') === 'AWS4-HMAC-SHA256';
-      } catch { hfSource = false; }
+        const token = parsed.searchParams.get('token') || '';
+        const fileId = parsed.searchParams.get('id') || '';
+        photosSource = parsed.protocol === 'https:'
+          && parsed.hostname === 'oriant-photos.vercel.app'
+          && parsed.pathname === '/api/public-download'
+          && [...parsed.searchParams.keys()].sort().join(',') === 'id,token'
+          && /^[0-9a-f]{48}$/i.test(token)
+          && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fileId);
+      } catch { photosSource = false; }
     }
-    if (!twitchSource && !hfSource) {
-      setStatus('error'); setMessage('Вставь ссылку на Twitch VOD или подписанную HF S3-ссылку на MP4.'); return;
+    if (!twitchSource && !photosSource) {
+      setStatus('error'); setMessage('Вставь ссылку на Twitch VOD или публичную ссылку на VOD из Oriant Photos.'); return;
     }
     setStatus('loading');
     try {
@@ -378,7 +381,7 @@ function App() {
     <section className="hero">
       <div className="eyebrow"><span/> AI VIDEO EDITOR <span className="line"/></div>
       <h1>Лучшие моменты из <em>твоих стримов.</em></h1>
-      <p className="lead">Вставь ссылку на Twitch VOD, прямую HF S3-ссылку на MP4 или загрузи файл. ИИ найдёт яркие моменты и соберёт готовое видео.</p>
+      <p className="lead">Вставь ссылку на Twitch VOD или публичную ссылку на VOD из Oriant Photos. ИИ найдёт яркие моменты и соберёт готовое видео.</p>
       <div className="stats"><div><b>24/7*</b><small>СЕРВЕРНАЯ ОБРАБОТКА</small></div><div><b>MP4</b><small>ГОТОВЫЙ РЕЗУЛЬТАТ</small></div></div>
       <div className="hero-visual" aria-hidden="true">
         <div className="visual-orbit"></div>
@@ -395,8 +398,8 @@ function App() {
     <section className="panel">
       <div className="panel-head"><div><span className="step">01</span><h2>Новый проект</h2></div><span className="private">● PRIVATE PROCESSING</span></div>
       <form onSubmit={submit}>
-        <label htmlFor="vod">ССЫЛКА НА TWITCH VOD ИЛИ HF MP4</label>
-        <div className="urlbox"><span className="twitch">▣</span><input id="vod" value={url} onChange={e=>setUrl(e.target.value)} placeholder="Twitch VOD или подписанная HF S3-ссылка на .mp4" required/><span className="paste">VIDEO URL</span></div>
+        <label htmlFor="vod">ССЫЛКА НА VOD</label>
+        <div className="urlbox"><span className="twitch">▣</span><input id="vod" value={url} onChange={e=>setUrl(e.target.value)} placeholder="Ссылка на Twitch VOD или VOD из Oriant Photos" required/><span className="paste">VIDEO URL</span></div>
         <div className="upload-alternative">
           <span>ИЛИ</span>
           <input ref={fileInputRef} className="file-input" type="file" accept=".mp4,video/mp4" onChange={e=>uploadMp4(e.target.files?.[0])}/>
