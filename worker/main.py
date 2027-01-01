@@ -837,6 +837,36 @@ def get_vod_title(url: str):
 
 
 def download_vod(url: str, folder: Path) -> Path:
+    if is_hf_s3_video_url(url):
+        source = folder / "source.mp4"
+        total = 0
+        try:
+            with httpx.stream("GET", url, follow_redirects=False, timeout=httpx.Timeout(60.0, connect=20.0)) as response:
+                if response.status_code in (301, 302, 303, 307, 308):
+                    raise RuntimeError("Hugging Face returned a redirect; use a fresh direct S3 download link.")
+                if response.status_code == 403:
+                    raise RuntimeError("The Hugging Face download link has expired or is invalid. Generate a fresh link and try again.")
+                response.raise_for_status()
+                content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+                if content_type not in {"video/mp4", "application/octet-stream", "binary/octet-stream"}:
+                    raise RuntimeError(f"The link did not return an MP4 file (content type: {content_type or 'unknown'}).")
+                with source.open("wb") as target:
+                    for chunk in response.iter_bytes(chunk_size=8 * 1024 * 1024):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MAX_DOWNLOAD_GB * 1024**3:
+                            raise RuntimeError(f"Video exceeds the configured {MAX_DOWNLOAD_GB:g} GB processing limit.")
+                        target.write(chunk)
+            with source.open("rb") as downloaded:
+                header = downloaded.read(12)
+            if len(header) < 12 or header[4:8] != b"ftyp":
+                raise RuntimeError("The downloaded file is not a valid MP4 container.")
+            return source
+        except Exception:
+            source.unlink(missing_ok=True)
+            raise
+
     output = folder / "source.%(ext)s"
     run([
         "yt-dlp", "--no-playlist", "--no-warnings",
