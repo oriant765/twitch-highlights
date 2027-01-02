@@ -17,6 +17,7 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, urlencode, parse_qs
 
 import psycopg
@@ -1451,6 +1452,87 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str, up
         WORKER_TASK_LOCK.release()
 
 
+def start_hf_range_server(remote_uri: str):
+    """Expose a private HF bucket object as a seekable localhost HTTP Range source."""
+    from huggingface_hub import HfFileSystem
+
+    fs = HfFileSystem(token=HF_TOKEN, block_size=8 * 1024 * 1024)
+    remote_path = remote_uri.removeprefix("hf://")
+    metadata = fs.info(remote_path)
+    size = int(metadata.get("size") or 0)
+    if size <= 0:
+        raise RuntimeError("Не удалось определить размер исходного VOD в Hugging Face Bucket")
+
+    class RangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _range(self):
+            value = self.headers.get("Range", "")
+            if not value:
+                return 0, size - 1, False
+            match = re.fullmatch(r"bytes=(\\d*)-(\\d*)", value.strip())
+            if not match:
+                return None
+            first, last = match.groups()
+            if not first:
+                length = int(last or 0)
+                if length <= 0:
+                    return None
+                return max(0, size - length), size - 1, True
+            start = int(first)
+            end = min(size - 1, int(last)) if last else size - 1
+            if start >= size or end < start:
+                return None
+            return start, end, True
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+
+        def do_GET(self):
+            selected = self._range()
+            if selected is None:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            start, end, partial = selected
+            length = end - start + 1
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            try:
+                with fs.open(remote_path, "rb", block_size=8 * 1024 * 1024) as remote:
+                    remote.seek(start)
+                    remaining = length
+                    while remaining:
+                        chunk = remote.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception:
+                logger.exception("HF ranged read failed at byte %s for %s", start, remote_uri)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, name="hf-range-source", daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/source.mp4"
+    logger.info("Started seekable HF range source for %s (%s bytes)", remote_uri, size)
+    return url, server, thread
+
+
 def mount_hf_bucket_readonly(bucket_name: str, mountpoint: Path, source_path: str):
     """Mount the HF bucket lazily so FFmpeg can seek/read remote VOD ranges without downloading the full file."""
     if not HF_TOKEN:
@@ -1501,7 +1583,7 @@ def resume_job(job_id: str):
     stop_heartbeat = threading.Event()
     heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat, job_id), daemon=True)
     heartbeat.start()
-    mountpoint = None
+    range_server = None
     try:
         with db() as conn:
             row = conn.execute(
@@ -1515,26 +1597,14 @@ def resume_job(job_id: str):
         target_seconds = max(1, int(source_duration * target_percent / 100))
         with tempfile.TemporaryDirectory(prefix=f"th-resume-{job_id[:8]}-") as temp:
             folder = Path(temp)
+            # Reuse completed Groq chunks; do not download or rebuild the 11+ GB source.
             transcript = transcribe_pending_chunks(job_id, folder, db, download_from_hf)
             if transcript is None:
                 logger.info("Job %s remains paused for the next Groq quota window", job_id)
                 return
-            # The source stays in Hugging Face. FFmpeg accesses it through a lazy,
-            # seekable mount and downloads only requested ranges into a small cache.
-            mountpoint = folder / "hf-source"
-            bucket_name = os.getenv("HF_BUCKET", "oriant765/twitch-highlights-vods")
-            source_relative_path = source_uri.split(f"hf://buckets/{bucket_name}/", 1)[-1]
-            source = mount_hf_bucket_readonly(bucket_name, mountpoint, source_relative_path)
-            try:
-                set_job(job_id, "analyzing")
-                finish_job(job_id, source, source_duration, target_seconds, quality, folder, transcript)
-            finally:
-                stopped = subprocess.run(
-                    ["hf-mount", "stop", str(mountpoint)],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30
-                )
-                if stopped.returncode:
-                    logger.warning("Could not cleanly unmount HF source %s: %s", mountpoint, stopped.stderr[-1000:])
+            source_url, range_server, _range_thread = start_hf_range_server(source_uri)
+            set_job(job_id, "analyzing")
+            finish_job(job_id, source_url, source_duration, target_seconds, quality, folder, transcript)
     except GeminiKeysExhausted as exc:
         logger.warning("Resumed job %s paused because all Gemini keys are unavailable: %s", job_id, exc)
         try:
@@ -1548,14 +1618,14 @@ def resume_job(job_id: str):
         except Exception:
             logger.exception("Could not persist failed status for resumed job %s", job_id)
     finally:
+        if range_server is not None:
+            range_server.shutdown()
+            range_server.server_close()
         stop_heartbeat.set()
         heartbeat.join(timeout=6)
-        if heartbeat.is_alive():
-            logger.warning("Keepalive thread for resumed job %s did not stop within 6 seconds", job_id)
         WORKER_TASK_LOCK.release()
 
 
-@app.on_event("startup")
 def ensure_schema():
     """Add retention and display metadata columns without touching other schemas."""
     with db() as conn:
