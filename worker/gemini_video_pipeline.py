@@ -330,10 +330,11 @@ def analyze_video(source: Path, duration: int, transcript, folder: Path, progres
                 batch.append((pending.pop(0), key_index))
 
             logger.info(
-                "Gemini batch starting: %s chunk(s) in parallel, %s key(s) currently available, %s chunk(s) waiting",
+                "Gemini batch starting: %s chunk(s) queued, %s key(s) currently available, %s chunk(s) waiting",
                 len(batch), len(available), len(pending)
             )
-            with ThreadPoolExecutor(max_workers=len(batch), thread_name_prefix="gemini-key") as executor:
+            max_parallel = max(1, min(len(clients), int(os.getenv("GEMINI_MAX_PARALLEL", "3"))))
+            with ThreadPoolExecutor(max_workers=min(len(batch), max_parallel), thread_name_prefix="gemini-key") as executor:
                 futures = {
                     executor.submit(
                         _analyze_chunk,
