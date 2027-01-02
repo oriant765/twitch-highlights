@@ -3,7 +3,8 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_LIMIT=134217728
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
     && curl -fsSL https://github.com/huggingface/hf-mount/releases/download/v0.15.0/hf-mount-x86_64-linux -o /usr/local/bin/hf-mount \
-    && chmod +x /usr/local/bin/hf-mount \
+    && curl -fsSL https://github.com/huggingface/hf-mount/releases/download/v0.15.0/hf-mount-nfs-x86_64-linux -o /usr/local/bin/hf-mount-nfs \
+    && chmod +x /usr/local/bin/hf-mount /usr/local/bin/hf-mount-nfs \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
