@@ -1451,12 +1451,54 @@ def process_job(job_id: str, vod_url: str, target_percent: int, quality: str, up
         WORKER_TASK_LOCK.release()
 
 
+def mount_hf_bucket_readonly(bucket_name: str, mountpoint: Path, source_path: str):
+    """Mount the HF bucket lazily so FFmpeg can seek/read remote VOD ranges without downloading the full file."""
+    if not HF_TOKEN:
+        raise RuntimeError("HF_TOKEN is not configured")
+    if not shutil.which("hf-mount"):
+        raise RuntimeError("hf-mount is not installed in this worker image")
+    mountpoint.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["HF_TOKEN"] = HF_TOKEN
+    command = [
+        "hf-mount", "start", "--read-only", "--read-ahead-mb", "128",
+        "bucket", bucket_name, str(mountpoint)
+    ]
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=env, timeout=90)
+    if result.returncode:
+        raise RuntimeError(
+            "Не удалось подключить Hugging Face Bucket как потоковый диск: "
+            + (result.stderr or result.stdout or "hf-mount failed")[-2500:]
+        )
+    remote_file = mountpoint / source_path.lstrip("/")
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if remote_file.is_file():
+                # Force a real remote read; stat alone can be served from metadata cache.
+                with remote_file.open("rb") as handle:
+                    header = handle.read(64)
+                if len(header) < 12 or header[4:8] != b"ftyp":
+                    raise RuntimeError("Исходник в Hugging Face не является корректным MP4.")
+                probe_duration(remote_file)
+                logger.info("Mounted remote VOD for seekable streaming: %s", remote_file)
+                return remote_file
+            time.sleep(1)
+        raise RuntimeError(f"Файл исходного видео не появился в смонтированном Bucket: {source_path}")
+    except Exception:
+        subprocess.run(["hf-mount", "stop", str(mountpoint)],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        raise
+
+
 def resume_job(job_id: str):
     WORKER_TASK_LOCK.acquire()
     job_id = str(job_id)
     stop_heartbeat = threading.Event()
     heartbeat = threading.Thread(target=keep_worker_awake, args=(stop_heartbeat, job_id), daemon=True)
     heartbeat.start()
+    mountpoint = None
     try:
         with db() as conn:
             row = conn.execute(
@@ -1474,8 +1516,12 @@ def resume_job(job_id: str):
             if transcript is None:
                 logger.info("Job %s remains paused for the next Groq quota window", job_id)
                 return
-            source = folder / "source.mp4"
-            download_from_hf(source_uri, source)
+            # The source stays in Hugging Face. FFmpeg accesses it through a lazy,
+            # seekable mount and downloads only requested ranges into a small cache.
+            mountpoint = folder / "hf-source"
+            bucket_name = os.getenv("HF_BUCKET", "oriant765/twitch-highlights-vods")
+            source_relative_path = source_uri.split(f"hf://buckets/{bucket_name}/", 1)[-1]
+            source = mount_hf_bucket_readonly(bucket_name, mountpoint, source_relative_path)
             set_job(job_id, "analyzing")
             finish_job(job_id, source, source_duration, target_seconds, quality, folder, transcript)
     except GeminiKeysExhausted as exc:
