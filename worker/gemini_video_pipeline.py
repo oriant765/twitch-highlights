@@ -14,8 +14,8 @@ from google.genai import types
 logger = logging.getLogger("twitch-highlights-gemini")
 MODEL = (os.getenv("GEMINI_VIDEO_MODEL") or "").strip() or "gemini-3.8-flash"
 CHUNK_SECONDS = 10 * 60
-VIDEO_FPS = 1
-MAX_UPLOAD_WAIT_SECONDS = 20 * 60
+FRAME_INTERVAL_SECONDS = 5
+FRAMES_PER_REQUEST = 30
 
 
 def _run(cmd):
@@ -38,20 +38,21 @@ def _transcript_for_window(transcript, start, end):
     return joined[:16000] or "No transcript available for this section."
 
 
-def _make_video_chunk(source: Path, start: int, duration: int, output: Path):
-    # A silent, 1-fps proxy keeps uploads small while giving Gemini a dense,
-    # chronological visual stream instead of a handful of unrelated stills.
+def _extract_frame_images(source: Path, start: int, duration: int, output_dir: Path):
+    """Extract timestamped JPEG stills; Gemini receives images, never an MP4."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    pattern = output_dir / "frame_%06d.jpg"
     _run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-ss", str(start), "-i", str(source), "-t", str(duration),
         "-map", "0:v:0", "-an",
-        "-vf", "fps=1,scale=960:-2:force_original_aspect_ratio=decrease",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
-        "-pix_fmt", "yuv420p", "-threads", "2", "-movflags", "+faststart",
-        str(output)
+        "-vf", f"fps=1/{FRAME_INTERVAL_SECONDS},scale=768:-2:force_original_aspect_ratio=decrease",
+        "-q:v", "5", "-threads", "2", str(pattern)
     ])
-    if not output.exists() or output.stat().st_size == 0:
-        raise RuntimeError(f"Could not prepare Gemini video chunk at {start}s")
+    frames = sorted(output_dir.glob("frame_*.jpg"))
+    if not frames:
+        raise RuntimeError(f"Could not extract Gemini image frames at {start}s")
+    return frames
 
 
 def _wait_for_file(client, uploaded):
@@ -138,32 +139,55 @@ class GeminiKeyUnavailable(RuntimeError):
 def _analyze_chunk(client, key_index: int, key_count: int, source: Path,
                    chunk_start: int, chunk_duration: int, transcript,
                    temp_dir: Path, chunk_index: int):
-    proxy = temp_dir / f"gemini_video_{chunk_index:04d}.mp4"
-    _make_video_chunk(source, chunk_start, chunk_duration, proxy)
+    frame_dir = temp_dir / f"gemini_frames_{chunk_index:04d}"
+    frames = _extract_frame_images(source, chunk_start, chunk_duration, frame_dir)
     transcript_context = _transcript_for_window(
         transcript, chunk_start, chunk_start + chunk_duration
     )
-    prompt = f"""
-You are an expert editor finding the best moments in a gaming livestream.
-Analyze the ENTIRE attached video chronologically. The attached clip starts at
-global VOD timestamp {chunk_start} seconds and is a silent visual proxy sampled
-at 1 frame per second. Do not assume audio is present.
+    all_events = []
+    logger.info(
+        "Gemini image chunk %s: extracted %s JPEG frames at %ss intervals; key slot %s/%s",
+        chunk_index + 1, len(frames), FRAME_INTERVAL_SECONDS, key_index + 1, key_count
+    )
+    try:
+        for batch_index in range(0, len(frames), FRAMES_PER_REQUEST):
+            batch = frames[batch_index:batch_index + FRAMES_PER_REQUEST]
+            timestamp_lines = []
+            image_parts = []
+            for frame_path in batch:
+                frame_number = int(frame_path.stem.split("_")[-1]) - 1
+                local_seconds = frame_number * FRAME_INTERVAL_SECONDS
+                timestamp_lines.append(f"{frame_path.name}: {local_seconds}s")
+                image_parts.append(types.Part.from_text(
+                    text=f"Frame timestamp within this 10-minute section: {local_seconds} seconds."
+                ))
+                image_parts.append(types.Part.from_bytes(
+                    data=frame_path.read_bytes(), mime_type="image/jpeg"
+                ))
+            prompt = f"""
+You are an expert editor finding the best moments in a Minecraft gaming livestream.
+You are receiving ONLY separate JPEG images, not a video. The images are in chronological
+order. Each image is explicitly labelled with its timestamp relative to this 10-minute
+section. The section begins at global VOD timestamp {chunk_start} seconds.
+
+Frame timestamps in this request:
+{chr(10).join(timestamp_lines)}
 
 Use this transcript as supporting context, not as proof of what is visible:
 <TRANSCRIPT>
 {transcript_context}
 </TRANSCRIPT>
 
-Find concrete highlight-worthy events, including Minecraft deaths and near-deaths,
-combat, kills, falls, explosions, creepers, rare discoveries, boss/dragon fights,
-victories, failures, clutch plays, surprising game states, inventory/building
-milestones, and meaningful streamer reactions if visible. Also find visually
-interesting moments that are not mentioned in the transcript.
+Find concrete highlight-worthy events: Minecraft deaths and near-deaths, combat,
+falls, explosions, creepers, rare discoveries, boss/dragon fights, victories,
+failures, clutch plays, surprising game states, inventory/building milestones,
+and meaningful streamer reactions if visible. Also find visually interesting
+moments not mentioned in the transcript. Do not invent motion or events between
+the supplied stills. Use the closest supplied frame timestamps to estimate when
+each event begins and ends. Include enough lead-in and payoff to understand it.
+Prefer distinct moments over duplicates. If uncertain, lower confidence.
 
-For each event, identify when the event begins and ends in seconds RELATIVE TO
-THIS ATTACHED CLIP. Include enough lead-in and payoff to understand what happened.
-Prefer distinct moments over many descriptions of the same event. Do not invent
-events. If uncertain, lower confidence. Return only valid JSON:
+Return only valid JSON:
 {{
   "events": [
     {{
@@ -172,95 +196,62 @@ events. If uncertain, lower confidence. Return only valid JSON:
       "category": "death|combat|clutch|discovery|victory|failure|reaction|funny|other",
       "interest": 0,
       "confidence": 0.0,
-      "description": "Specific explanation of what happens and why it matters",
+      "description": "Specific explanation of what is visible and why it matters",
       "visual_cues": ["visible cue"]
     }}
-  ],
-  "section_summary": "Brief summary of the section"
+  ]
 }}
-Interest is an integer from 0 to 10. Only include real candidate moments; do not
-fill the response with ordinary uneventful gameplay. Use precise timestamps.
+Interest is an integer from 0 to 10. Only include real candidate moments, not
+ordinary uneventful gameplay. Timestamps must be relative to the full 10-minute
+section, not to this smaller image batch.
 """
-    uploaded = None
-    try:
-        logger.info(
-            "Gemini visual chunk %s assigned to API key slot %s/%s",
-            chunk_index + 1, key_index + 1, key_count
-        )
-        uploaded = client.files.upload(
-            file=proxy,
-            config=types.UploadFileConfig(
-                mime_type="video/mp4",
-                display_name=f"oriant-twitch-highlights-{chunk_index + 1}"
-            )
-        )
-        uploaded = _wait_for_file(client, uploaded)
-        for attempt in range(3):
-            try:
-                response = client.models.generate_content(
-                    model=MODEL,
-                    contents=[uploaded, prompt],
-                    config=types.GenerateContentConfig(
-                        temperature=0.2,
-                        max_output_tokens=8192,
-                        response_mime_type="application/json"
-                    )
-                )
-                return _parse_response(response.text)
-            except Exception as exc:
-                if _is_quota_error(exc):
-                    raise GeminiKeyUnavailable(
-                        key_index, "quota",
-                        f"Gemini key slot {key_index + 1} reached its quota: {str(exc)[:1000]}"
-                    ) from exc
-                if _is_key_rejected(exc):
-                    raise GeminiKeyUnavailable(
-                        key_index, "invalid_key",
-                        f"Gemini key slot {key_index + 1} was rejected: {str(exc)[:1000]}"
-                    ) from exc
-                if _is_transient_error(exc):
-                    if attempt < 2:
-                        delay = 10 * (attempt + 1)
-                        logger.warning(
-                            "Gemini temporary server error on key slot %s; retrying in %ss: %s",
-                            key_index + 1, delay, exc
+            for attempt in range(3):
+                try:
+                    response = client.models.generate_content(
+                        model=MODEL,
+                        contents=[prompt, *image_parts],
+                        config=types.GenerateContentConfig(
+                            temperature=0.2,
+                            max_output_tokens=4096,
+                            response_mime_type="application/json"
                         )
-                        time.sleep(delay)
-                        continue
-                    raise GeminiKeyUnavailable(
-                        key_index, "transient",
-                        f"Gemini key slot {key_index + 1} remains temporarily unavailable: {str(exc)[:1000]}"
-                    ) from exc
-                raise
-    except GeminiKeyUnavailable:
-        raise
-    except Exception as exc:
-        if _is_quota_error(exc):
-            raise GeminiKeyUnavailable(
-                key_index, "quota",
-                f"Gemini upload on key slot {key_index + 1} reached its quota: {str(exc)[:1000]}"
-            ) from exc
-        if _is_key_rejected(exc):
-            raise GeminiKeyUnavailable(
-                key_index, "invalid_key",
-                f"Gemini upload key slot {key_index + 1} was rejected: {str(exc)[:1000]}"
-            ) from exc
-        if _is_transient_error(exc):
-            raise GeminiKeyUnavailable(
-                key_index, "transient",
-                f"Gemini key slot {key_index + 1} is temporarily unavailable: {str(exc)[:1000]}"
-            ) from exc
-        raise
+                    )
+                    all_events.extend(_parse_response(response.text))
+                    logger.info(
+                        "Gemini image batch %s/%s for section %s completed (%s frames)",
+                        batch_index // FRAMES_PER_REQUEST + 1,
+                        (len(frames) + FRAMES_PER_REQUEST - 1) // FRAMES_PER_REQUEST,
+                        chunk_index + 1, len(batch)
+                    )
+                    break
+                except Exception as exc:
+                    if _is_quota_error(exc):
+                        raise GeminiKeyUnavailable(
+                            key_index, "quota",
+                            f"Gemini key slot {key_index + 1} reached its quota: {str(exc)[:1000]}"
+                        ) from exc
+                    if _is_key_rejected(exc):
+                        raise GeminiKeyUnavailable(
+                            key_index, "invalid_key",
+                            f"Gemini key slot {key_index + 1} was rejected: {str(exc)[:1000]}"
+                        ) from exc
+                    if _is_transient_error(exc):
+                        if attempt < 2:
+                            delay = 10 * (attempt + 1)
+                            logger.warning(
+                                "Gemini temporary server error on image batch; retrying in %ss: %s",
+                                delay, exc
+                            )
+                            time.sleep(delay)
+                            continue
+                        raise GeminiKeyUnavailable(
+                            key_index, "transient",
+                            f"Gemini key slot {key_index + 1} remains temporarily unavailable: {str(exc)[:1000]}"
+                        ) from exc
+                    raise
     finally:
-        if uploaded is not None:
-            try:
-                client.files.delete(name=uploaded.name)
-            except Exception:
-                logger.warning("Could not delete temporary Gemini file %s", uploaded.name, exc_info=True)
-        try:
-            proxy.unlink(missing_ok=True)
-        except OSError:
-            pass
+        shutil.rmtree(frame_dir, ignore_errors=True)
+    return all_events
 
 def _configured_clients():
     keys = []
@@ -410,13 +401,14 @@ def analyze_video(source: Path, duration: int, transcript, folder: Path, progres
         "model": MODEL,
         "provider": "Google Gemini API",
         "sampling": {
-            "analysis_mode": "native_video",
+            "analysis_mode": "timestamped_image_frames",
             "source_video_processed": True,
-            "proxy_fps": VIDEO_FPS,
+            "frame_interval_seconds": FRAME_INTERVAL_SECONDS,
+            "frames_per_request": FRAMES_PER_REQUEST,
             "chunk_seconds": CHUNK_SECONDS,
             "chunks_analyzed": chunk_count,
-            "approx_visual_samples": int(duration) * VIDEO_FPS,
-            "note": "Gemini received chronological video segments, not a small set of selected stills. Video ingestion/model sampling may internally subsample frames."
+            "approx_visual_samples": (int(duration) + FRAME_INTERVAL_SECONDS - 1) // FRAME_INTERVAL_SECONDS,
+            "note": "Gemini received timestamped JPEG image frames in small batches; no MP4 was uploaded to Gemini."
         },
         "events": deduplicated
     }
