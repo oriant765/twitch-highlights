@@ -1522,8 +1522,16 @@ def resume_job(job_id: str):
             bucket_name = os.getenv("HF_BUCKET", "oriant765/twitch-highlights-vods")
             source_relative_path = source_uri.split(f"hf://buckets/{bucket_name}/", 1)[-1]
             source = mount_hf_bucket_readonly(bucket_name, mountpoint, source_relative_path)
-            set_job(job_id, "analyzing")
-            finish_job(job_id, source, source_duration, target_seconds, quality, folder, transcript)
+            try:
+                set_job(job_id, "analyzing")
+                finish_job(job_id, source, source_duration, target_seconds, quality, folder, transcript)
+            finally:
+                stopped = subprocess.run(
+                    ["hf-mount", "stop", str(mountpoint)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30
+                )
+                if stopped.returncode:
+                    logger.warning("Could not cleanly unmount HF source %s: %s", mountpoint, stopped.stderr[-1000:])
     except GeminiKeysExhausted as exc:
         logger.warning("Resumed job %s paused because all Gemini keys are unavailable: %s", job_id, exc)
         try:
