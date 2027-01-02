@@ -39,6 +39,21 @@ def _transcript_for_window(transcript, start, end):
     return joined[:16000] or "No transcript available for this section."
 
 
+def _make_video_chunk(source: Path, start: int, duration: int, output: Path):
+    """Legacy helper retained for the separate montage-boundary analyzer."""
+    _run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", str(start), "-i", str(source), "-t", str(duration),
+        "-map", "0:v:0", "-an",
+        "-vf", "fps=1,scale=960:-2:force_original_aspect_ratio=decrease",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+        "-pix_fmt", "yuv420p", "-threads", "2", "-movflags", "+faststart",
+        str(output)
+    ])
+    if not output.exists() or output.stat().st_size == 0:
+        raise RuntimeError(f"Could not prepare boundary-analysis proxy at {start}s")
+
+
 def _extract_frame_images(source: Path, start: int, duration: int, output_dir: Path):
     """Extract timestamped JPEG stills; Gemini receives images, never an MP4."""
     output_dir.mkdir(parents=True, exist_ok=True)
