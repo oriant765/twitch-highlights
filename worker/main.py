@@ -1471,7 +1471,7 @@ def start_hf_range_server(remote_uri: str):
             value = self.headers.get("Range", "")
             if not value:
                 return 0, size - 1, False
-            match = re.fullmatch(r"bytes=(\\d*)-(\\d*)", value.strip())
+            match = re.fullmatch(r"bytes=(\d*)-(\d*)", value.strip())
             if not match:
                 return None
             first, last = match.groups()
