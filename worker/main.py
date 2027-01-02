@@ -1460,8 +1460,11 @@ def mount_hf_bucket_readonly(bucket_name: str, mountpoint: Path, source_path: st
     mountpoint.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["HF_TOKEN"] = HF_TOKEN
+    cache_dir = mountpoint.parent / "hf-mount-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
     command = [
         "hf-mount", "start", "--read-only", "--read-ahead-mb", "128",
+        "--cache-size", str(512 * 1024 * 1024), "--cache-dir", str(cache_dir),
         "bucket", bucket_name, str(mountpoint)
     ]
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
